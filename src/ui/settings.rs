@@ -483,6 +483,14 @@ fn sections(app: &App) -> Vec<Section> {
         ),
         |settings| &mut settings.history_prefetch,
     );
+    chats.toggle(
+        translated(locale, "Translate Catalan messages into Spanish"),
+        translated(
+            locale,
+            "Translated on this computer. The first time, a 140 MB language model downloads from Hugging Face.",
+        ),
+        |settings| &mut settings.translate_messages,
+    );
     // macOS has no public API to pause other apps' media.
     if crate::media_pause::SUPPORTED {
         chats.toggle(

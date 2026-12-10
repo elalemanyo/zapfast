@@ -67,6 +67,7 @@ mod star_recovery;
 mod statuses;
 mod sticker_pace;
 mod stickers;
+mod translations;
 #[cfg(test)]
 mod write_batching;
 
@@ -8205,6 +8206,13 @@ impl Worker {
                     limit,
                 });
             }
+            Command::Translate { chat, id, text } => self.translate(chat, id, text),
+            Command::Translated {
+                chat,
+                id,
+                source,
+                outcome,
+            } => self.translation_done(chat, id, source, outcome),
             // Stores the open chat's unsent text, or clears it when empty.
             Command::SaveDraft { chat, text } => {
                 let at = std::time::SystemTime::now()

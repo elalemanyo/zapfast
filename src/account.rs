@@ -23,6 +23,11 @@ use crate::settings::AccountSettings;
 /// waiting out the worker's day-long cache.
 pub(crate) const AVATAR_REVALIDATE: Duration = Duration::from_secs(15 * 60);
 
+/// Received messages asked to be translated, by chat and message id: the hash
+/// of the text asked about (`crate::translate::source_hash`) and the outcome,
+/// `None` while the worker is at it.
+pub type Translations = HashMap<(ChatId, String), (u64, Option<crate::translate::Outcome>)>;
+
 /// One WhatsApp account's runtime state.
 pub struct Account {
     pub id: AccountId,
@@ -141,6 +146,11 @@ pub struct Account {
     pub account_privacy: crate::privacy::Snapshot,
     pub blocklist: crate::blocking::Blocklist,
     pub interactive_sending: HashSet<(ChatId, String)>,
+    /// Received messages asked to be translated this session, by chat and
+    /// message id: the hash of the text asked about
+    /// (`crate::translate::source_hash`) and the outcome, `None` while the
+    /// worker is at it.
+    pub translations: Translations,
     pub group_saving: HashSet<ChatId>,
     /// Chats whose disappearing-timer change is on its way to WhatsApp. The
     /// control stays disabled and the old timer stays visible until it lands.
@@ -319,6 +329,7 @@ impl Account {
             account_privacy: crate::privacy::Snapshot::default(),
             blocklist: Default::default(),
             interactive_sending: HashSet::new(),
+            translations: HashMap::new(),
             group_saving: HashSet::new(),
             timer_saving: HashSet::new(),
             reported_online: None,

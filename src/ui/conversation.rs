@@ -2801,6 +2801,9 @@ struct View<'a> {
     copy_rows: Option<&'a std::sync::Mutex<Vec<crate::transcript::Row>>>,
     /// How far this chat's downloading attachments have got, by message.
     download_progress: Option<&'a HashMap<String, u8>>,
+    /// This account's translations (`Account::translations`) while
+    /// Settings translates messages; `None` while it does not.
+    translations: Option<&'a crate::account::Translations>,
 }
 
 /// How far `message`'s attachment download has got, once the worker has said.
@@ -3291,6 +3294,7 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat, under: f32) {
         copy_rows: (!app.selection.as_ref().is_some_and(|(id, _)| *id == chat.id))
             .then_some(app.copy_rows.as_ref()),
         download_progress: app.download_progress.get(&chat.id),
+        translations: app.settings.translate_messages.then_some(&app.translations),
     };
     let mut actions = Vec::new();
     let mut anchored = false;
@@ -7707,6 +7711,7 @@ pub(crate) fn list_menu(
         account_receipts_off: app.account_receipts_off,
         copy_rows: Some(app.copy_rows.as_ref()),
         download_progress: app.download_progress.get(&chat.id),
+        translations: app.settings.translate_messages.then_some(&app.translations),
         selecting: false,
         motion_playing: None,
         starred: marks.starred.then_some(&stars),
@@ -8846,7 +8851,15 @@ fn content(
                 preview_card(ui, view, message, preview, width, actions);
             }
             let span = (message.quoted.is_some() || preview.is_some()).then_some(width);
-            rich_body(ui, view, message, text, width, Some(reserve), span, actions)
+            match translation(view, message, text, actions) {
+                Some(outcome) => {
+                    // The time and ticks go on a row of their own below.
+                    rich_body(ui, view, message, text, width, None, span, actions);
+                    translation_note(ui, view, message, text, outcome, width, actions);
+                    None
+                }
+                None => rich_body(ui, view, message, text, width, Some(reserve), span, actions),
+            }
         }
         Content::Image {
             caption,
@@ -10301,6 +10314,86 @@ fn interactive_buttons(
         );
     }
     ui.spacing_mut().item_spacing.y = spacing;
+}
+
+/// The translation to draw under a received message's text, asking for one
+/// the first time the message is drawn and again after an edit. Only a
+/// finished translation or a failed one is drawn: while the worker is at it,
+/// and for text in a language read here, nothing is.
+fn translation<'a>(
+    view: &View<'a>,
+    message: &Message,
+    text: &str,
+    actions: &mut Vec<Action>,
+) -> Option<&'a crate::translate::Outcome> {
+    let translations = view.translations?;
+    if message.from_me || text.trim().is_empty() {
+        return None;
+    }
+    let source = crate::translate::source_hash(text);
+    match translations.get(&(message.chat.clone(), message.id.clone())) {
+        Some((asked, outcome)) if *asked == source => outcome
+            .as_ref()
+            .filter(|outcome| **outcome != crate::translate::Outcome::Untranslated),
+        _ => {
+            actions.push(Action::Translate {
+                chat: message.chat.clone(),
+                id: message.id.clone(),
+                text: text.to_owned(),
+            });
+            None
+        }
+    }
+}
+
+/// A message's translation below its text, or a retry when it failed.
+fn translation_note(
+    ui: &mut egui::Ui,
+    view: &View<'_>,
+    message: &Message,
+    text: &str,
+    outcome: &crate::translate::Outcome,
+    width: f32,
+    actions: &mut Vec<Action>,
+) {
+    let palette = view.palette;
+    ui.add_space(4.0);
+    match outcome {
+        crate::translate::Outcome::Translated { from, text } => {
+            let label = crate::i18n::gettext(view.locale, "Translated from {}").replace(
+                "{}",
+                &crate::i18n::gettext(view.locale, crate::translate::language_name(from)),
+            );
+            widgets::rich_text(ui, &label, theme::regular(12.0), palette.secondary);
+            ui.add_space(2.0);
+            let line = widgets::line(
+                ui,
+                text,
+                theme::regular(BODY_SIZE),
+                palette.text,
+                width,
+                usize::MAX,
+            );
+            let (rect, _) = ui.allocate_exact_size(line.size(), Sense::hover());
+            if ui.is_rect_visible(rect) {
+                line.paint(ui, rect.min, palette.text);
+            }
+        }
+        crate::translate::Outcome::Failed => {
+            let label = crate::i18n::gettext(view.locale, "Couldn't translate · click to retry");
+            let response = widgets::rich_text(ui, &label, theme::regular(12.0), palette.secondary)
+                .interact(Sense::click())
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            if response.clicked() {
+                actions.push(Action::Translate {
+                    chat: message.chat.clone(),
+                    id: message.id.clone(),
+                    text: text.to_owned(),
+                });
+            }
+        }
+        crate::translate::Outcome::Untranslated => {}
+    }
 }
 
 /// Draws formatted message text. `reserve` leaves footer space on the last
@@ -14276,6 +14369,7 @@ END:VCARD"
             account_receipts_off: false,
             copy_rows: Some(app.copy_rows.as_ref()),
             download_progress: None,
+            translations: None,
             selecting: false,
             motion_playing: None,
             starred: None,
@@ -14283,6 +14377,107 @@ END:VCARD"
             pin_notices: &[],
         };
         check(&view);
+    }
+
+    #[test]
+    fn a_received_text_asks_once_for_its_translation_and_then_draws_it() {
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        with_still_view(|still| {
+            let text = "Molt bé, gràcies!";
+            let mut message = crate::archive::tests::message("1@s.whatsapp.net", "m1", 0, false);
+            message.content = Content::Text {
+                text: text.into(),
+                preview: None,
+            };
+            let key = (message.chat.clone(), message.id.clone());
+            let draw = |view: &View<'_>, message: &Message| {
+                let mut actions = Vec::new();
+                let mut footer_space = Some(Rect::NOTHING);
+                let mut output = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            vec2(400.0, 300.0),
+                        )),
+                        ..Default::default()
+                    },
+                    |ui| footer_space = content(ui, view, message, 300.0, 40.0, &mut actions),
+                );
+                output.textures_delta.clear();
+                (actions, footer_space)
+            };
+            let asks = |actions: &[Action]| {
+                actions
+                    .iter()
+                    .filter(|action| matches!(action, Action::Translate { .. }))
+                    .count()
+            };
+
+            // Off in Settings: nothing is asked.
+            assert_eq!(asks(&draw(still, &message).0), 0);
+
+            let mut translations = HashMap::new();
+            let (actions, footer_space) = draw(
+                &View {
+                    translations: Some(&translations),
+                    ..*still
+                },
+                &message,
+            );
+            assert_eq!(asks(&actions), 1, "the first draw asks");
+            assert!(
+                footer_space.is_some(),
+                "the time still fits beside the text"
+            );
+
+            // Waiting: no second request.
+            let source = crate::translate::source_hash(text);
+            translations.insert(key.clone(), (source, None));
+            let view = View {
+                translations: Some(&translations),
+                ..*still
+            };
+            assert_eq!(asks(&draw(&view, &message).0), 0);
+
+            // Translated: drawn below the text, with the time on its own row.
+            translations.insert(
+                key.clone(),
+                (
+                    source,
+                    Some(crate::translate::Outcome::Translated {
+                        from: "ca".into(),
+                        text: "Muy bien, ¡gracias!".into(),
+                    }),
+                ),
+            );
+            let view = View {
+                translations: Some(&translations),
+                ..*still
+            };
+            let (actions, footer_space) = draw(&view, &message);
+            assert_eq!(asks(&actions), 0);
+            assert!(
+                footer_space.is_none(),
+                "the time goes below the translation"
+            );
+
+            // An edit asks again.
+            message.content = Content::Text {
+                text: "Molt bé, gràcies a tots!".into(),
+                preview: None,
+            };
+            assert_eq!(asks(&draw(&view, &message).0), 1);
+
+            // Our own messages are never translated.
+            message.from_me = true;
+            translations.clear();
+            let view = View {
+                translations: Some(&translations),
+                ..*still
+            };
+            assert_eq!(asks(&draw(&view, &message).0), 0);
+        });
     }
 
     #[test]

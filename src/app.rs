@@ -4204,6 +4204,20 @@ impl App {
                 }
             }
             Event::LinkPreview { url, preview } => self.link_preview_arrived(url, preview),
+            Event::Translation {
+                chat,
+                id,
+                source,
+                outcome,
+            } => {
+                // An answer about the text before an edit is stale: the
+                // edited text's own answer is coming.
+                if let Some((asked, answer)) = self.translations.get_mut(&(chat, id))
+                    && *asked == source
+                {
+                    *answer = Some(outcome);
+                }
+            }
             Event::Call(update) => self.handle_call_update(*update),
             Event::PhoneOnlyCall(update) => self.handle_phone_only_call(*update),
             Event::CallDevices(devices) => self.call_devices = *devices,
@@ -8517,6 +8531,19 @@ impl App {
                 }
                 motion.state = MediaState::Downloading;
                 self.backend.send(Command::DownloadMotion { chat, message });
+            }
+            Action::Translate { chat, id, text } => {
+                if !self.settings.translate_messages {
+                    return;
+                }
+                let source = crate::translate::source_hash(&text);
+                let key = (chat.clone(), id.clone());
+                // A bubble drawn twice before its request is applied asks twice.
+                if self.translations.get(&key) == Some(&(source, None)) {
+                    return;
+                }
+                self.translations.insert(key, (source, None));
+                self.backend.send(Command::Translate { chat, id, text });
             }
             Action::Download {
                 manual,

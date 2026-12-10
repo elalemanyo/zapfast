@@ -532,6 +532,9 @@ pub struct Settings {
     /// The last choice of the new-contact dialog's "Save to phone" box, which
     /// starts the next one and applies when a contact is renamed.
     pub save_contacts_to_phone: bool,
+    /// Translate received Catalan messages into Spanish on this computer
+    /// (`crate::translate`); the model downloads the first time it is needed.
+    pub translate_messages: bool,
     /// Legacy plaintext code, accepted once and rewritten as a verifier.
     #[serde(skip_serializing)]
     pub chat_lock_code: Option<String>,
@@ -602,6 +605,7 @@ impl Default for Settings {
             check_for_updates: true,
             download_updates_automatically: false,
             save_contacts_to_phone: true,
+            translate_messages: false,
             voice_speed: 1.0,
             pause_other_media: true,
             pause_media_while_recording: None,

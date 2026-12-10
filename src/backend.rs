@@ -280,6 +280,22 @@ pub enum Command {
         request: u64,
         result: Result<Option<(PathBuf, crate::archive::chat_export::Counts)>, String>,
     },
+    /// Translates a received message on this computer when it is in a
+    /// language with a model (`crate::translate`); answered by
+    /// [`Event::Translation`]. `text` is the message's text as drawn.
+    Translate {
+        chat: ChatId,
+        id: String,
+        text: String,
+    },
+    /// Internal: the translation thread finished `Translate`. `source` is
+    /// the hash of the text it was given.
+    Translated {
+        chat: ChatId,
+        id: String,
+        source: u64,
+        outcome: crate::translate::Outcome,
+    },
     /// Stores the open chat's unsent text, so it survives a restart.
     SaveDraft {
         chat: ChatId,
@@ -1348,6 +1364,14 @@ pub enum Event {
     },
     /// The phone's "Disable link previews", sent at start and on every change.
     LinkPreviewsDisabled(bool),
+    /// What became of a message's [`Command::Translate`]. `source` is the
+    /// hash of the text it was asked about.
+    Translation {
+        chat: ChatId,
+        id: String,
+        source: u64,
+        outcome: crate::translate::Outcome,
+    },
     /// What the page at `url` says about itself, or `None` when it said nothing.
     LinkPreview {
         url: String,
