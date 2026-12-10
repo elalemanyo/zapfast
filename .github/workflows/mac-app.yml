@@ -1,7 +1,8 @@
 name: Mac app
 
 # Builds ZapFast.app for trying a branch on a Mac without a release: on each
-# push to the translation branch (Apple Silicon), or on demand from the
+# push to the translation branch (Intel, which Apple Silicon Macs run through
+# Rosetta, since Apple Silicon runners are often out of capacity), or on demand from the
 # Actions tab once this file is on the default branch. The app is ad-hoc
 # signed, not notarized: the first time, open it with right-click > Open (or
 # run `xattr -dr com.apple.quarantine ZapFast.app`).
@@ -11,10 +12,10 @@ on:
   workflow_dispatch:
     inputs:
       architecture:
-        description: Apple Silicon (arm64), Intel (x86_64), or both (universal)
+        description: Apple Silicon (arm64) or Intel (x86_64)
         type: choice
-        options: [arm64, x86_64, universal]
-        default: arm64
+        options: [x86_64, arm64]
+        default: x86_64
 
 permissions:
   contents: read
@@ -24,41 +25,23 @@ env:
 
 jobs:
   app:
-    name: ZapFast.app (${{ inputs.architecture || 'arm64' }})
-    # Apple Silicon runners are often out of capacity for a fork; an Intel
-    # runner cross-compiles the arm64 app just as well.
-    runs-on: macos-15-intel
+    name: ZapFast.app (${{ inputs.architecture || 'x86_64' }})
+    # Each architecture builds on its own kind of Mac: ct2rs-sys picks its
+    # compiler flags from the build machine, so it cannot cross-compile.
+    runs-on: ${{ inputs.architecture == 'arm64' && 'macos-latest' || 'macos-15-intel' }}
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-apple-darwin,x86_64-apple-darwin
-      - run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
 
       - name: Build
         env:
-          ARCHITECTURE: ${{ inputs.architecture || 'arm64' }}
+          ARCHITECTURE: ${{ inputs.architecture || 'x86_64' }}
         run: |
+          test "$(uname -m)" = "$ARCHITECTURE"
+          cargo build --locked --release
           mkdir -p out
-          case "$ARCHITECTURE" in
-            arm64)
-              cargo build --locked --release --target aarch64-apple-darwin
-              cp target/aarch64-apple-darwin/release/zapfast out/zapfast
-              ;;
-            x86_64)
-              cargo build --locked --release --target x86_64-apple-darwin
-              cp target/x86_64-apple-darwin/release/zapfast out/zapfast
-              ;;
-            universal)
-              cargo build --locked --release --target aarch64-apple-darwin
-              cargo build --locked --release --target x86_64-apple-darwin
-              lipo -create \
-                target/aarch64-apple-darwin/release/zapfast \
-                target/x86_64-apple-darwin/release/zapfast \
-                -output out/zapfast
-              ;;
-          esac
+          cp target/release/zapfast out/zapfast
 
       - name: App bundle
         env:
@@ -71,7 +54,7 @@ jobs:
 
       - uses: actions/upload-artifact@v7
         with:
-          name: ZapFast-${{ inputs.architecture || 'arm64' }}
+          name: ZapFast-${{ inputs.architecture || 'x86_64' }}
           path: out/*.zip
           if-no-files-found: error
           retention-days: 14
