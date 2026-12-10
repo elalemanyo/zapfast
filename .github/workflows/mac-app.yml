@@ -22,6 +22,9 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  # Built natively, libwebp-sys2 would link the system's libwebp, which macOS
+  # lacks; this compiles its bundled copy, as a cross build already does.
+  LIBWEBP_SYS_STATIC: "1"
 
 jobs:
   app:
