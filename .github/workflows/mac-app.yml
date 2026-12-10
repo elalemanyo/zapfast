@@ -1,0 +1,75 @@
+name: Mac app
+
+# Builds ZapFast.app for trying a branch on a Mac without a release: on each
+# push to the translation branch (Apple Silicon), or on demand from the
+# Actions tab once this file is on the default branch. The app is ad-hoc
+# signed, not notarized: the first time, open it with right-click > Open (or
+# run `xattr -dr com.apple.quarantine ZapFast.app`).
+on:
+  push:
+    branches: [feature/translate-messages]
+  workflow_dispatch:
+    inputs:
+      architecture:
+        description: Apple Silicon (arm64), Intel (x86_64), or both (universal)
+        type: choice
+        options: [arm64, x86_64, universal]
+        default: arm64
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  app:
+    name: ZapFast.app (${{ inputs.architecture || 'arm64' }})
+    runs-on: macos-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+
+      - name: Build
+        env:
+          ARCHITECTURE: ${{ inputs.architecture || 'arm64' }}
+        run: |
+          mkdir -p out
+          case "$ARCHITECTURE" in
+            arm64)
+              cargo build --locked --release --target aarch64-apple-darwin
+              cp target/aarch64-apple-darwin/release/zapfast out/zapfast
+              ;;
+            x86_64)
+              cargo build --locked --release --target x86_64-apple-darwin
+              cp target/x86_64-apple-darwin/release/zapfast out/zapfast
+              ;;
+            universal)
+              cargo build --locked --release --target aarch64-apple-darwin
+              cargo build --locked --release --target x86_64-apple-darwin
+              lipo -create \
+                target/aarch64-apple-darwin/release/zapfast \
+                target/x86_64-apple-darwin/release/zapfast \
+                -output out/zapfast
+              ;;
+          esac
+
+      - name: App bundle
+        env:
+          BRANCH: ${{ github.ref_name }}
+        run: |
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          bash packaging/macos/bundle.sh out/zapfast out/ZapFast.app "$version"
+          # ditto keeps the bundle's signature and symlinks intact in the zip.
+          ditto -c -k --keepParent out/ZapFast.app "out/ZapFast-${BRANCH//\//-}.zip"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ZapFast-${{ inputs.architecture || 'arm64' }}
+          path: out/*.zip
+          if-no-files-found: error
+          retention-days: 14
