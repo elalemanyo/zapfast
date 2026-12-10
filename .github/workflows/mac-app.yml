@@ -25,7 +25,9 @@ env:
 jobs:
   app:
     name: ZapFast.app (${{ inputs.architecture || 'arm64' }})
-    runs-on: macos-latest
+    # Apple Silicon runners are often out of capacity for a fork; an Intel
+    # runner cross-compiles the arm64 app just as well.
+    runs-on: macos-15-intel
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v7
