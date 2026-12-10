@@ -123,6 +123,12 @@ qrcode = { version = "0.14", default-features = false }
 # and TLS stack.
 ureq = { version = "3", default-features = false, features = ["rustls", "socks-proxy"] }
 jiff = "1.0"
+# Offline message translation: lingua tells a message's language, and
+# CTranslate2 runs an OPUS-MT model on the CPU. ruy is CTranslate2's portable
+# CPU backend, built from source with the C++ compiler and cmake (already a
+# build dependency for libopus); nothing is linked from the system.
+lingua = { version = "1.8", default-features = false, features = ["catalan", "english", "french", "german", "italian", "portuguese", "spanish"] }
+ct2rs = { version = "0.12", default-features = false, features = ["sentencepiece", "ruy"] }
 # Treats joined emoji as one grapheme. Already included through egui.
 unicode-segmentation = "1"
 # Unicode bidi properties; already included through URL/IDNA handling.

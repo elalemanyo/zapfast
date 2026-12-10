@@ -47,6 +47,9 @@ for its picture, to build a [preview](/using-zapfast/#writing). It has no
 telemetry. It also asks
 `api.github.com` once a day whether a newer release exists; you can turn this
 off in Settings. Downloading an update fetches release files from GitHub.
+With [message translation](/settings-and-files/#settings) on, it downloads the
+translation model from Hugging Face once; messages are translated on your
+computer and their text is never sent anywhere.
 
 Unlinking from Settings tells the phone to forget the device and deletes
 the local archive and caches.
