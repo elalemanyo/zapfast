@@ -223,6 +223,8 @@ pub enum Command {
         mentions: Vec<String>,
         /// A preview built here for the first link in `text`.
         preview: Option<crate::model::ComposedPreview>,
+        /// What the reader wrote, when `text` is its translation.
+        written: Option<crate::model::Written>,
     },
     /// Reads the page behind a link in the composer; answered by
     /// [`Event::LinkPreview`]. A newer request replaces an unfinished one.
@@ -288,6 +290,19 @@ pub enum Command {
         id: String,
         text: String,
         want: crate::translate::Want,
+        /// A message we sent: only what we wrote is looked for, in the
+        /// archive, and nothing is translated.
+        from_me: bool,
+    },
+    /// Translates the composer's draft into `into` ahead of every received
+    /// message (`crate::translate::submit_draft`); answered by
+    /// [`Event::DraftTranslation`] under `request`, the draft's
+    /// `crate::translate::draft_hash`. `read` is what the reader reads.
+    TranslateDraft {
+        request: u64,
+        text: String,
+        into: String,
+        read: Vec<String>,
     },
     /// Internal: the translation thread's word on `Translate`, once it knows
     /// the language and again when done. `source` is the request's hash
@@ -1366,8 +1381,14 @@ pub enum Event {
     },
     /// The phone's "Disable link previews", sent at start and on every change.
     LinkPreviewsDisabled(bool),
+    /// What became of [`Command::TranslateDraft`] `request`.
+    DraftTranslation {
+        request: u64,
+        outcome: crate::translate::Outcome,
+    },
     /// What became of a message's [`Command::Translate`]. `source` is the
-    /// request's hash (`crate::translate::request_hash`).
+    /// request's hash (`crate::translate::request_hash`, or
+    /// `crate::translate::written_hash` for a message we sent).
     Translation {
         chat: ChatId,
         id: String,

@@ -2926,6 +2926,16 @@ pub fn forward_limit(frequently_forwarded: bool) -> usize {
     }
 }
 
+/// What the reader wrote, for a message that went out translated
+/// (`crate::translate`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Written {
+    /// The language the message went out in (ISO 639-1).
+    pub sent_in: String,
+    /// The reader's own text.
+    pub text: String,
+}
+
 /// Actions queued by views and applied after drawing.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Action {
@@ -3052,6 +3062,9 @@ pub enum Action {
         text: String,
         /// Quoted message id.
         quoting: Option<crate::model::ReplyTarget>,
+        /// What the reader wrote, when `text` is its translation: kept
+        /// beside the message on this computer only.
+        written: Option<Written>,
     },
     /// Sends a spot as a location message.
     SendLocation {
@@ -3103,12 +3116,27 @@ pub enum Action {
         message: String,
     },
     /// Translate a received message when it is in a language the reader
-    /// does not read (`crate::translate`); `text` is what the bubble draws. Also a click on a failed translation, to try again.
+    /// does not read (`crate::translate`); `text` is what the bubble draws.
+    /// Also a click on a failed translation, to try again. For a message we
+    /// sent (`from_me`), what we wrote, if it went out translated.
     Translate {
         chat: ChatId,
         id: String,
         text: String,
+        from_me: bool,
     },
+    /// Replies in `chat` go out in `language` (ISO 639-1), translated from
+    /// what the reader writes; `None` sends what they write as it is.
+    SetReplyLanguage {
+        chat: ChatId,
+        language: Option<String>,
+    },
+    /// The composer's "Write in another language…": asks which language
+    /// replies in `chat` go out in.
+    ChooseReplyLanguage(ChatId),
+    /// The reader's own wording of the draft's translation, or `None` to
+    /// follow the draft again.
+    EditDraftTranslation(Option<String>),
     Download {
         /// The reader asked for it (a click, a menu item): exempt from the
         /// automatic download limit.

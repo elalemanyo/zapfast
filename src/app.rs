@@ -679,6 +679,12 @@ pub struct App {
     next_pending_id: AttachmentId,
     /// Whether the composer plus menu is open or closing.
     pub composer_tools_open: bool,
+    /// The composer's translation into the open chat's language, while its
+    /// replies go out translated.
+    pub(crate) draft_translation: Option<DraftTranslation>,
+    /// The chat whose reply language the composer asks for, after "Write in
+    /// another language…".
+    pub reply_choosing: Option<ChatId>,
     /// In-chat audio player.
     pub player: Player,
     /// In-chat video player.
@@ -1738,6 +1744,8 @@ impl App {
             pending_view_once: false,
             next_pending_id: 0,
             composer_tools_open: false,
+            draft_translation: None,
+            reply_choosing: None,
             player: Player::new(waker.clone()),
             video: crate::video::Player::new(waker.clone()),
             video_chat: None,
@@ -4204,6 +4212,9 @@ impl App {
                 }
             }
             Event::LinkPreview { url, preview } => self.link_preview_arrived(url, preview),
+            Event::DraftTranslation { request, outcome } => {
+                self.draft_translated(request, outcome);
+            }
             Event::Translation {
                 chat,
                 id,
@@ -4211,7 +4222,8 @@ impl App {
                 outcome,
             } => {
                 // An answer about the text before an edit is stale: the
-                // edited text's own answer is coming.
+                // edited text's own answer is coming. A message we sent
+                // asks about what we wrote, under its own hash.
                 if let Some((asked, answer)) = self.translations.get_mut(&(chat, id))
                     && *asked == source
                 {
@@ -7294,6 +7306,7 @@ impl App {
         chat: ChatId,
         text: String,
         quoting: Option<crate::model::ReplyTarget>,
+        written: Option<crate::model::Written>,
     ) {
         let text = text.trim().to_owned();
         if text.is_empty() {
@@ -7341,6 +7354,7 @@ impl App {
         // The text is on its way, so there is nothing left to restore.
         self.store_draft(&chat, "");
         self.backend.send(Command::SendText {
+            written,
             chat,
             text,
             quoting,
@@ -7621,6 +7635,7 @@ impl App {
     fn tick(&mut self, ctx: &egui::Context) {
         let now = Instant::now();
         self.tick_call(ctx);
+        self.pump_draft_translation(ctx, now);
         if self.composing
             && let Some(last) = self.last_keystroke
             && now.duration_since(last) > COMPOSING_TIMEOUT
@@ -8400,11 +8415,15 @@ impl App {
                 self.close_open_chat();
             }
             Action::SendText {
+                written,
                 chat,
                 text,
                 quoting,
             } => {
-                self.send_text(chat, text, quoting);
+                if written.is_some() {
+                    self.draft_sent();
+                }
+                self.send_text(chat, text, quoting, written);
                 self.reply_to = None;
             }
             Action::SendLocation {
@@ -8532,11 +8551,20 @@ impl App {
                 motion.state = MediaState::Downloading;
                 self.backend.send(Command::DownloadMotion { chat, message });
             }
-            Action::Translate { chat, id, text } => {
+            Action::Translate {
+                chat,
+                id,
+                text,
+                from_me,
+            } => {
                 let Some(want) = self.settings.translation(self.locale) else {
                     return;
                 };
-                let source = crate::translate::request_hash(&text, want.key());
+                let source = if from_me {
+                    crate::translate::written_hash(&text)
+                } else {
+                    crate::translate::request_hash(&text, want.key())
+                };
                 let key = (chat.clone(), id.clone());
                 // A bubble drawn twice before its request is applied asks
                 // twice, and one being translated needs no second ask.
@@ -8552,8 +8580,17 @@ impl App {
                     id,
                     text,
                     want,
+                    from_me,
                 });
             }
+            Action::SetReplyLanguage { chat, language } => {
+                self.set_reply_language(chat, language);
+            }
+            Action::ChooseReplyLanguage(chat) => {
+                self.composer_tools_open = false;
+                self.reply_choosing = Some(chat);
+            }
+            Action::EditDraftTranslation(text) => self.edit_draft_translation(text),
             Action::Download {
                 manual,
                 card,
@@ -13587,7 +13624,9 @@ fn notification_eligible(chat: &Chat, now: i64, message_at: i64) -> bool {
 }
 
 mod calls;
+mod replies;
 pub use calls::CallPerson;
+pub use replies::{DraftState, DraftTranslation};
 
 /// The composer characters in `start..end`, if the range is a real one.
 fn composer_char_range(text: &str, start: usize, end: usize) -> Option<String> {
@@ -13953,6 +13992,198 @@ mod tests {
     fn app() -> App {
         let root = std::env::temp_dir().join(format!("zapfast-app-{}", std::process::id()));
         App::headless(AppDirs::under(&root), Settings::default()).0
+    }
+
+    /// A reply is written in Spanish and goes out in Catalan: translated
+    /// once the reader stops typing, sent only once its translation is in,
+    /// with what they wrote kept beside it.
+    #[test]
+    fn a_reply_goes_out_translated_into_the_chats_language() {
+        use crate::app::replies::DRAFT_PAUSE;
+        use crate::translate::Outcome;
+        let mut app = app();
+        let ctx = egui::Context::default();
+        let (backend, mut commands) = Backend::recording();
+        app.backend = backend;
+        app.link = LinkStatus::Connected;
+        app.settings.translate_messages = true;
+        app.settings.read_languages = vec!["es".into()];
+        let chat = "15550002222@s.whatsapp.net";
+        app.chats.push(Chat::new(chat.into(), "Fixture".into()));
+        app.open_chat = Some(chat.into());
+
+        // A received message in Catalan makes the chat's language known.
+        let mut received = crate::archive::tests::message(chat, "in", 10, false);
+        received.content = Content::text("Bon dia a tots!".to_owned());
+        app.conversations
+            .entry(chat.into())
+            .or_default()
+            .messages
+            .push(received);
+        assert_eq!(app.chat_language(chat), None);
+        app.translations.insert(
+            (chat.into(), "in".into()),
+            (1, Some(Outcome::Translating { from: "ca".into() })),
+        );
+        assert_eq!(app.chat_language(chat).as_deref(), Some("ca"));
+
+        // Off until the reader turns it on, and then remembered for the chat.
+        app.composer = "Yo llevo el pan".into();
+        let now = Instant::now();
+        app.pump_draft_translation(&ctx, now + DRAFT_PAUSE * 2);
+        assert!(app.draft_translation().is_none());
+        assert!(commands.try_recv().is_err());
+        app.apply(
+            Action::SetReplyLanguage {
+                chat: chat.into(),
+                language: Some("ca".into()),
+            },
+            &ctx,
+        );
+        assert_eq!(app.reply_language(chat), Some("ca"));
+        assert_eq!(
+            app.account()
+                .settings
+                .reply_languages
+                .get(chat)
+                .map(String::as_str),
+            Some("ca")
+        );
+
+        // Typing: nothing is asked until the draft has stood for a pause.
+        app.pump_draft_translation(&ctx, now);
+        assert!(commands.try_recv().is_err());
+        assert_eq!(app.draft_state(), Some(DraftState::Translating));
+        app.pump_draft_translation(&ctx, now + DRAFT_PAUSE);
+        let Ok(Command::TranslateDraft {
+            request,
+            text,
+            into,
+            read,
+        }) = commands.try_recv()
+        else {
+            panic!("the draft is translated");
+        };
+        assert_eq!((text.as_str(), into.as_str()), ("Yo llevo el pan", "ca"));
+        assert_eq!(read, ["es"]);
+        app.pump_draft_translation(&ctx, now + DRAFT_PAUSE * 3);
+        assert!(commands.try_recv().is_err(), "asked once");
+
+        // Send waits for the translation.
+        assert_eq!(app.translated_send(), None);
+        app.draft_translated(
+            request,
+            Outcome::Translated {
+                from: "es".into(),
+                text: "Jo porto el pa".into(),
+            },
+        );
+        assert_eq!(
+            app.draft_state(),
+            Some(DraftState::Ready("Jo porto el pa".into()))
+        );
+        let (text, written) = app.translated_send().expect("ready to send");
+        assert_eq!(text, "Jo porto el pa");
+        assert_eq!(
+            written,
+            crate::model::Written {
+                sent_in: "ca".into(),
+                text: "Yo llevo el pan".into(),
+            }
+        );
+
+        // A changed draft is stale until it is translated again; the
+        // reader's own wording stands whatever the draft says.
+        app.composer = "Yo llevo el pan y el vino".into();
+        assert_eq!(app.draft_state(), Some(DraftState::Translating));
+        app.apply(
+            Action::EditDraftTranslation(Some("Jo porte el pa i el vi".into())),
+            &ctx,
+        );
+        assert_eq!(
+            app.draft_state(),
+            Some(DraftState::Ready("Jo porte el pa i el vi".into()))
+        );
+        app.pump_draft_translation(&ctx, now + DRAFT_PAUSE * 9);
+        assert!(
+            commands.try_recv().is_err(),
+            "an edited translation is not asked for"
+        );
+
+        // Sent: the translation goes, with what was written beside it.
+        let (text, written) = app.translated_send().unwrap();
+        app.apply(
+            Action::SendText {
+                chat: chat.into(),
+                text,
+                quoting: None,
+                written: Some(written),
+            },
+            &ctx,
+        );
+        let sent = std::iter::from_fn(|| commands.try_recv().ok())
+            .find_map(|command| match command {
+                Command::SendText { text, written, .. } => Some((text, written)),
+                _ => None,
+            })
+            .expect("sent");
+        assert_eq!(sent.0, "Jo porte el pa i el vi");
+        assert_eq!(
+            sent.1.map(|written| written.text).as_deref(),
+            Some("Yo llevo el pan y el vino")
+        );
+        assert_eq!(
+            app.draft_translation()
+                .and_then(|translation| translation.edited.clone()),
+            None,
+            "the next draft starts afresh"
+        );
+
+        // Turned off, or translation off in Settings: sent as written.
+        app.apply(
+            Action::SetReplyLanguage {
+                chat: chat.into(),
+                language: None,
+            },
+            &ctx,
+        );
+        assert_eq!(app.reply_language(chat), None);
+        assert!(app.draft_translation().is_none());
+        app.apply(
+            Action::SetReplyLanguage {
+                chat: chat.into(),
+                language: Some("ca".into()),
+            },
+            &ctx,
+        );
+        app.settings.translate_messages = false;
+        assert_eq!(app.reply_language(chat), None);
+        assert_eq!(app.chat_language(chat), None);
+    }
+
+    /// "Write in another language…" asks for a language first; picking one
+    /// turns translation on for the chat.
+    #[test]
+    fn writing_in_another_language_asks_which_first() {
+        let mut app = app();
+        let ctx = egui::Context::default();
+        app.settings.translate_messages = true;
+        app.settings.read_languages = vec!["es".into()];
+        let chat = "15550002222@s.whatsapp.net";
+        app.open_chat = Some(chat.into());
+        app.composer_tools_open = true;
+        app.apply(Action::ChooseReplyLanguage(chat.into()), &ctx);
+        assert_eq!(app.reply_choosing.as_deref(), Some(chat));
+        assert!(!app.composer_tools_open);
+        app.apply(
+            Action::SetReplyLanguage {
+                chat: chat.into(),
+                language: Some("en".into()),
+            },
+            &ctx,
+        );
+        assert_eq!(app.reply_choosing, None);
+        assert_eq!(app.reply_language(chat), Some("en"));
     }
 
     #[test]
@@ -15682,6 +15913,7 @@ mod tests {
         app.blocklist.ids = Some([chat.into()].into());
         app.apply(
             Action::SendText {
+                written: None,
                 chat: chat.into(),
                 text: app.composer.clone(),
                 quoting: None,
@@ -23180,6 +23412,7 @@ mod tests {
         app.forward_recipients = vec!["other@s.whatsapp.net".into()];
         let sends = [
             Action::SendText {
+                written: None,
                 chat: chat.into(),
                 text: "Text fixture".into(),
                 quoting: None,
@@ -23216,6 +23449,7 @@ mod tests {
         app.chat_filter = ChatFilter::Favorites;
         app.apply(
             Action::SendText {
+                written: None,
                 chat: chat.into(),
                 text: "Text fixture".into(),
                 quoting: None,
@@ -23328,6 +23562,7 @@ mod tests {
         app.reply_to = Some("original".into());
         app.apply(
             Action::SendText {
+                written: None,
                 chat: chat.into(),
                 text: "Reply fixture".into(),
                 quoting: app.reply_to.clone(),
@@ -23388,6 +23623,7 @@ mod tests {
 
         app.apply(
             Action::SendText {
+                written: None,
                 chat: chat.into(),
                 text: "Reply fixture".into(),
                 quoting: Some("older-message".into()),
@@ -23408,6 +23644,7 @@ mod tests {
         app.scroll_to_bottom = false;
         app.apply(
             Action::SendText {
+                written: None,
                 chat: chat.into(),
                 text: "Latest fixture".into(),
                 quoting: None,
@@ -23475,6 +23712,7 @@ mod tests {
         let text = std::mem::take(&mut app.composer);
         app.apply(
             Action::SendText {
+                written: None,
                 chat: PREVIEW_CHAT.into(),
                 text,
                 quoting: None,
@@ -24695,6 +24933,7 @@ mod tests {
         );
         app.apply(
             Action::SendText {
+                written: None,
                 chat: sender.into(),
                 text: "Private reply".into(),
                 quoting: Some(target.clone()),
@@ -24758,6 +24997,7 @@ mod tests {
             } else {
                 app.apply(
                     Action::SendText {
+                        written: None,
                         chat: recipient.into(),
                         text: "Private draft".into(),
                         quoting: Some(target.clone()),
@@ -25126,6 +25366,7 @@ mod tests {
                 }
                 let action = match kind {
                     0 => Action::SendText {
+                        written: None,
                         chat: recipient.into(),
                         text: "Private draft".into(),
                         quoting: Some(target.clone()),

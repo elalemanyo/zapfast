@@ -1388,6 +1388,78 @@ fn interactive_sample(app: &mut App, with_image: bool) {
 
 /// The first chat with only its last two messages: a conversation shorter
 /// than the view, which sits at its bottom.
+/// The `translation` page: a chat in Catalan read in Spanish, with a
+/// received message's translation, a sent message beside what was written
+/// for it, and a reply being written in Spanish to go out in Catalan.
+fn translation_sample(app: &mut App) {
+    use crate::translate::Outcome;
+    app.settings.translate_messages = true;
+    app.settings.read_languages = vec!["es".into()];
+    let Some(want) = app.settings.translation(app.locale).map(|want| want.key()) else {
+        return;
+    };
+    let id = SAMPLES[0].id;
+    let now = crate::util::now();
+    let translated = |text: &str| Outcome::Translated {
+        from: "ca".into(),
+        text: text.into(),
+    };
+    let rows = [
+        (
+            "translation-1",
+            false,
+            "Qui porta el pa i la beguda dissabte?",
+            translated("¿Quién trae el pan y la bebida el sábado?"),
+        ),
+        (
+            "translation-2",
+            true,
+            "Jo porte el pa i el vi. A quina hora quedem per a muntar les taules?",
+            Outcome::Written {
+                sent_in: "ca".into(),
+                text: "Yo llevo el pan y el vino. ¿A qué hora quedamos para montar las mesas?"
+                    .into(),
+            },
+        ),
+        (
+            "translation-3",
+            false,
+            "A les nou, per favor! I si plou ho fem dins del poliesportiu.",
+            translated("¡A las nueve, por favor! Y si llueve lo hacemos dentro del polideportivo."),
+        ),
+    ];
+    for (index, (message_id, from_me, text, outcome)) in rows.into_iter().enumerate() {
+        let Some(conversation) = app.conversations.get_mut(id) else {
+            return;
+        };
+        conversation.messages.push(message(
+            id,
+            message_id,
+            from_me,
+            now - 60 + index as i64 * 20,
+            Content::text(text.to_owned()),
+        ));
+        let source = if from_me {
+            crate::translate::written_hash(text)
+        } else {
+            crate::translate::request_hash(text, want)
+        };
+        app.translations.insert(
+            (id.to_owned(), message_id.to_owned()),
+            (source, Some(outcome)),
+        );
+    }
+    app.account_mut()
+        .settings
+        .reply_languages
+        .insert(id.to_owned(), "ca".to_owned());
+    app.open_chat = Some(id.into());
+    app.composer = "Perfecto, nos vemos a las nueve.".into();
+    app.show_draft_translation("Perfecte, ens veiem a les nou.");
+    app.typing.clear();
+    app.scroll_to_bottom = true;
+}
+
 fn short_chat_sample(app: &mut App) {
     let id = SAMPLES[0].id;
     let conversation = app.conversations.get_mut(id).unwrap();
@@ -2232,6 +2304,21 @@ pub fn apply_flags(app: &mut App, page: Option<&str>) {
                 }
             }
             "phone-menu" => phone_menu_sample(app),
+            "translation" => translation_sample(app),
+            // A chat whose replies go out as written: the plus menu offers
+            // "Write in another language…", and then its language is asked.
+            "translation-menu" | "translation-choose" => {
+                translation_sample(app);
+                let chat = SAMPLES[0].id.to_owned();
+                app.account_mut().settings.reply_languages.remove(&chat);
+                app.composer.clear();
+                app.draft_translation = None;
+                if part == "translation-menu" {
+                    app.composer_tools_open = true;
+                } else {
+                    app.reply_choosing = Some(chat);
+                }
+            }
             "short-chat" => short_chat_sample(app),
             "chat-menu" => app.open_chat_menu = Some(app.chats[0].id.clone()),
             "archive-failed" => {
@@ -5130,6 +5217,7 @@ mod tests {
         let send = |app: &mut App| {
             let last = app.visible_chats().last().map(|chat| chat.id.clone());
             app.actions.push(crate::model::Action::SendText {
+                written: None,
                 chat: last.expect("sample chats"),
                 text: "Fixture".into(),
                 quoting: None,
@@ -10449,7 +10537,10 @@ mod tests {
             "sticker-pack-view",
             "typing",
             "composer-tools",
-            "camera",
+            "translation",
+            "translation,light",
+            "translation-menu",
+            "translation-choose",
             "camera,light",
             "camera-failed",
             "link-preview",
@@ -26402,6 +26493,7 @@ mod tests {
         assert!(!app.sidebar_visible);
         app.composer = "hello".into();
         app.actions.push(crate::model::Action::SendText {
+            written: None,
             chat: sample_ids()[0].into(),
             text: "hello".into(),
             quoting: None,

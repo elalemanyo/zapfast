@@ -884,6 +884,9 @@ pub struct AccountSettings {
     /// The chip the Calls page last showed, as
     /// [`crate::model::CallFilter::key`] writes it; `None` shows every call.
     pub call_filter: Option<String>,
+    /// Chats whose replies go out translated, and the language each goes
+    /// out in (ISO 639-1): the reader turned it on in the composer.
+    pub reply_languages: std::collections::BTreeMap<String, String>,
 }
 
 impl Default for AccountSettings {
@@ -900,6 +903,7 @@ impl Default for AccountSettings {
             history_prefetch: false,
             list_filter: None,
             call_filter: None,
+            reply_languages: std::collections::BTreeMap::new(),
         }
     }
 }
@@ -918,6 +922,7 @@ impl AccountSettings {
             history_prefetch: false,
             list_filter: None,
             call_filter: None,
+            reply_languages: std::collections::BTreeMap::new(),
         }
     }
 

@@ -3588,6 +3588,7 @@ mod tests {
         let before = offset();
         assert!(before > COMPACT_CELL, "the rail starts far down");
         app.actions.push(Action::SendText {
+            written: None,
             chat: ids[30].clone(),
             text: "Backlog reply fixture".into(),
             quoting: None,

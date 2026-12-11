@@ -1708,6 +1708,7 @@ fn composer(app: &mut App, ui: &mut egui::Ui, chat: &Chat, review_send: Option<b
             if app.pending.is_empty() && app.recording.is_none() {
                 link_preview_strip(app, ui);
             }
+            draft_translation_strip(app, ui, chat);
             app.prepare_composer_undo(ui.ctx());
             let id = composer_id();
             let has_focus = ui.memory(|memory| memory.has_focus(id));
@@ -1768,7 +1769,49 @@ fn composer(app: &mut App, ui: &mut egui::Ui, chat: &Chat, review_send: Option<b
             let line = (line_height + COMPOSER_PADDING)
                 .round()
                 .max(COMPOSER_CONTROL);
-            let button_width = if review_send.is_some() { 0.0 } else { line };
+            // While replies go out translated, Send names the language.
+            let translated_send = app.draft_translation().map(|translation| {
+                crate::i18n::gettext(app.locale, "Send in {}").replace(
+                    "{}",
+                    &crate::i18n::gettext(
+                        app.locale,
+                        crate::translate::language_name(&translation.into),
+                    ),
+                )
+            });
+            let draft_ready = !matches!(
+                app.draft_state(),
+                Some(crate::app::DraftState::Translating | crate::app::DraftState::Failed)
+            );
+            // Spelled out only where the field keeps room to write in.
+            let send_label = translated_send
+                .as_ref()
+                .filter(|_| review_send.is_none() && !app.composer.trim().is_empty())
+                .map(|label| (label.clone(), labeled_send_width(ui, label, line)))
+                .filter(|(_, width)| ui.available_width() - width >= LABELED_SEND_ROOM);
+            let button_width = if review_send.is_some() {
+                0.0
+            } else if let Some((_, width)) = &send_label {
+                *width
+            } else {
+                line
+            };
+            // The translate button, in a chat whose replies go out
+            // translated or whose others write a language the reader doesn't.
+            let translate_toggle = (review_send.is_none()
+                && app.editing.is_none()
+                && app.pending.is_empty())
+            .then(|| {
+                app.reply_language(&chat.id)
+                    .map(|on| (true, on.to_owned()))
+                    .or_else(|| app.chat_language(&chat.id).map(|other| (false, other)))
+            })
+            .flatten();
+            let toggle_width = if translate_toggle.is_some() {
+                COMPOSER_CONTROL + ui.spacing().item_spacing.x
+            } else {
+                0.0
+            };
             let view_once = app.editing.is_none()
                 && (app.pending_supports_view_once() || app.pending_view_once);
             let view_once_width = if view_once { COMPOSER_CONTROL + ui.spacing().item_spacing.x } else { 0.0 };
@@ -1846,8 +1889,12 @@ fn composer(app: &mut App, ui: &mut egui::Ui, chat: &Chat, review_send: Option<b
                     ui.add_space(COMPOSER_TEXT_GAP - ui.spacing().item_spacing.x - 8.0);
                 }
                 // The send button closes the row, flush with the field's end.
-                let field_width =
-                    (ui.available_width() - button_width - view_once_width - ui.spacing().item_spacing.x).max(0.0);
+                let field_width = (ui.available_width()
+                    - button_width
+                    - view_once_width
+                    - toggle_width
+                    - ui.spacing().item_spacing.x)
+                    .max(0.0);
                 // The ink is centred on the controls, not the line box: the
                 // span from a capital's top to a descender's bottom sits as far
                 // from the field's top as from its bottom. Inter's box leaves
@@ -2147,7 +2194,35 @@ fn composer(app: &mut App, ui: &mut egui::Ui, chat: &Chat, review_send: Option<b
                 {
                     app.actions.push(Action::SetPendingViewOnce(!app.pending_view_once));
                 }
-                let ready = !app.composer.trim().is_empty()
+                if let Some((on, language)) = &translate_toggle {
+                    let name = crate::i18n::gettext(
+                        app.locale,
+                        crate::translate::language_name(language),
+                    );
+                    let tooltip = if *on {
+                        crate::i18n::gettext(app.locale, "Stop translating replies")
+                            .into_owned()
+                    } else {
+                        crate::i18n::gettext(app.locale, "Reply in {}").replace("{}", &name)
+                    };
+                    let toggle = last_line(ui, line, |ui| {
+                        theme::icon_button(
+                            ui,
+                            Icon::Languages,
+                            22.0,
+                            if *on { palette.accent } else { palette.secondary },
+                            if *on { palette.accent } else { palette.text },
+                            &tooltip,
+                        )
+                    });
+                    if toggle.clicked() {
+                        app.actions.push(Action::SetReplyLanguage {
+                            chat: chat.id.clone(),
+                            language: (!*on).then(|| language.clone()),
+                        });
+                    }
+                }
+                let ready = (!app.composer.trim().is_empty() && draft_ready)
                     || !app.pending.is_empty()
                     || (unsent_voice.is_some() && app.editing.is_none());
                 let (fill, hover, icon) = if ready {
@@ -2172,6 +2247,13 @@ fn composer(app: &mut App, ui: &mut egui::Ui, chat: &Chat, review_send: Option<b
                     {
                         app.actions.push(Action::StartRecording);
                     }
+                } else if let Some((label, _)) = &send_label {
+                    if labeled_send_button(ui, label, button_width, line, fill, hover, icon)
+                        .tab_stop(Stop::Send)
+                        .clicked()
+                    {
+                        send_click = true;
+                    }
                 } else {
                     let icon_kind = if app.editing.is_some() {
                         Icon::Check
@@ -2185,7 +2267,9 @@ fn composer(app: &mut App, ui: &mut egui::Ui, chat: &Chat, review_send: Option<b
                         fill,
                         hover,
                         icon,
-                        crate::i18n::gettext(app.locale, "Send").as_ref(),
+                        translated_send.as_deref().unwrap_or(
+                            crate::i18n::gettext(app.locale, "Send").as_ref(),
+                        ),
                     )
                         .tab_stop(Stop::Send)
                         .clicked()
@@ -2200,12 +2284,21 @@ fn composer(app: &mut App, ui: &mut egui::Ui, chat: &Chat, review_send: Option<b
             theme::focus_outline(ui, id, pill.response.rect, f32::from(COMPOSER_RADIUS));
             ui.ctx()
                 .data_mut(|data| data.insert_temp(composer_pill_id(), pill.response.rect));
+            // A draft that goes out translated waits for its translation.
+            let waiting = app.draft_state().is_some() && app.translated_send().is_none();
             if (send_key || send_click)
+                && !waiting
                 && (!app.composer.trim().is_empty() || !app.pending.is_empty())
             {
+                let translated = app.translated_send();
                 let text = std::mem::take(&mut app.composer);
                 if app.pending.is_empty() {
+                    let (text, written) = match translated {
+                        Some((translation, written)) => (translation, Some(written)),
+                        None => (text, None),
+                    };
                     app.actions.push(Action::SendText {
+                        written,
                         chat: chat.id.clone(),
                         text,
                         quoting: app.reply_to.clone(),
@@ -2369,6 +2462,343 @@ fn composer_pill(palette: &Palette) -> Frame {
 
 /// The plus menu beside the composer: send files, take a photo, send
 /// documents or a location, or create a poll.
+/// How wide Send is when it names the language a draft goes out in.
+fn labeled_send_width(ui: &egui::Ui, label: &str, height: f32) -> f32 {
+    let text = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), theme::semibold(14.0), Color32::WHITE)
+        .size()
+        .x;
+    (SEND_LABEL_PADDING + SEND_ICON + SEND_ICON_GAP + text + SEND_LABEL_PADDING + 2.0)
+        .ceil()
+        .max(height)
+}
+
+const SEND_LABEL_PADDING: f32 = 14.0;
+/// The least room the composer keeps beside a spelled-out Send for its
+/// field and other buttons; a narrower one gets the round button.
+const LABELED_SEND_ROOM: f32 = 380.0;
+const SEND_ICON: f32 = 18.0;
+const SEND_ICON_GAP: f32 = 7.0;
+
+/// Send as a pill naming the language the draft goes out in, so it is
+/// clear what the chat gets.
+fn labeled_send_button(
+    ui: &mut egui::Ui,
+    label: &str,
+    width: f32,
+    height: f32,
+    fill: Color32,
+    hover: Color32,
+    color: Color32,
+) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(vec2(width, height), Sense::click());
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        painter.rect_filled(
+            rect,
+            CornerRadius::same((height / 2.0).round() as u8),
+            if response.hovered() { hover } else { fill },
+        );
+        let icon = Rect::from_center_size(
+            egui::pos2(
+                rect.left() + SEND_LABEL_PADDING + SEND_ICON / 2.0,
+                rect.center().y,
+            ),
+            vec2(SEND_ICON, SEND_ICON),
+        );
+        theme::paint_icon(ui, Icon::Send, icon, SEND_ICON, color);
+        let galley = painter.layout_no_wrap(label.to_owned(), theme::semibold(14.0), color);
+        painter.galley(
+            egui::pos2(
+                icon.right() + SEND_ICON_GAP,
+                rect.center().y - galley.size().y / 2.0,
+            ),
+            galley,
+            color,
+        );
+    }
+    ui.ctx()
+        .accesskit_node_builder(response.id, |node| node.set_label(label));
+    if response.has_focus() {
+        theme::focus_outline(ui, response.id, rect, height / 2.0);
+    }
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// A small clickable word in the translation strip's heading.
+fn strip_link(ui: &mut egui::Ui, label: &str, color: Color32, tooltip: &str) -> egui::Response {
+    ui.add(
+        egui::Label::new(
+            egui::RichText::new(label)
+                .font(theme::semibold(12.0))
+                .color(color),
+        )
+        .sense(Sense::click()),
+    )
+    .on_hover_cursor(egui::CursorIcon::PointingHand)
+    .on_hover_text(tooltip)
+}
+
+/// The draft's translation into the chat's language, above the field,
+/// in the tinted box received translations are drawn in: what Send will
+/// send, for the reader to check, reword, or take back to their own text.
+/// After "Write in another language…", it asks for the language first.
+fn draft_translation_strip(app: &mut App, ui: &mut egui::Ui, chat: &Chat) {
+    use crate::app::DraftState;
+    const BAR: f32 = 3.0;
+    let choosing = app.reply_choosing.as_deref() == Some(chat.id.as_str())
+        && app.reply_language(&chat.id).is_none()
+        && app.settings.translation(app.locale).is_some()
+        && app.editing.is_none()
+        && app.pending.is_empty()
+        && app.recording.is_none();
+    let into = if choosing {
+        None
+    } else {
+        match app.draft_translation() {
+            Some(translation) => Some(translation.into.clone()),
+            None => return,
+        }
+    };
+    let state = app.draft_state();
+    let edited = app
+        .draft_translation()
+        .is_some_and(|translation| translation.edited.is_some());
+    let own = app
+        .settings
+        .read_languages(app.locale)
+        .first()
+        .cloned()
+        .unwrap_or_default();
+    let palette = app.palette;
+    let locale = app.locale;
+    let name = |code: &str| {
+        crate::i18n::gettext(locale, crate::translate::language_name(code)).into_owned()
+    };
+    let edit_id = egui::Id::unique(("draft-translation-edit", &chat.id));
+    widgets::raised(ui, &palette, strip_frame(&palette), |ui| {
+        ui.set_width(ui.available_width());
+        let inner = (ui.available_width() - BAR - 16.0).max(1.0);
+        let frame = Frame::new()
+            .fill(palette.accent.linear_multiply(0.12))
+            .corner_radius(CornerRadius::same(6))
+            .inner_margin(Margin {
+                left: (BAR + 8.0) as i8,
+                right: 8,
+                top: 5,
+                bottom: 7,
+            })
+            .show(ui, |ui| {
+                ui.set_width(inner);
+                ui.allocate_ui_with_layout(
+                    vec2(inner, 0.0),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0;
+                        theme::icon(
+                            ui,
+                            if edited {
+                                Icon::Pencil
+                            } else {
+                                Icon::Languages
+                            },
+                            14.0,
+                            palette.accent,
+                        );
+                        widgets::rich_text(
+                            ui,
+                            &crate::i18n::gettext(locale, "Sends in"),
+                            theme::semibold(12.0),
+                            palette.accent,
+                        );
+                        let current = into.as_deref().map_or_else(
+                            || crate::i18n::gettext(locale, "Choose a language").into_owned(),
+                            name,
+                        );
+                        let picker = strip_link(
+                            ui,
+                            &format!("{current} ▾"),
+                            palette.accent,
+                            &crate::i18n::gettext(locale, "The language this chat gets"),
+                        );
+                        // Asked for from the menu: the list opens by itself, once.
+                        let opened = egui::Id::unique(("reply-language-opened", &chat.id));
+                        if choosing
+                            && !ui
+                                .ctx()
+                                .data(|data| data.get_temp::<bool>(opened).unwrap_or(false))
+                        {
+                            egui::Popup::open_id(
+                                ui.ctx(),
+                                egui::Popup::default_response_id(&picker),
+                            );
+                            ui.ctx().data_mut(|data| data.insert_temp(opened, true));
+                        } else if !choosing {
+                            ui.ctx().data_mut(|data| data.remove::<bool>(opened));
+                        }
+                        egui::Popup::menu(&picker)
+                            .width(170.0)
+                            .frame(widgets::menu_frame(&palette))
+                            .show(|ui| {
+                                for code in crate::translate::draft_languages(&own) {
+                                    if widgets::menu_item(ui, &palette, None, &name(code)) {
+                                        app.actions.push(Action::SetReplyLanguage {
+                                            chat: chat.id.clone(),
+                                            language: Some(code.to_owned()),
+                                        });
+                                    }
+                                }
+                            });
+                        if edited {
+                            widgets::rich_text(
+                                ui,
+                                &format!("· {}", crate::i18n::gettext(locale, "edited")),
+                                theme::regular(12.0),
+                                palette.secondary,
+                            );
+                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let (label, tooltip) = if choosing {
+                                (
+                                    crate::i18n::gettext(locale, "Cancel"),
+                                    crate::i18n::gettext(locale, "Send what I write as it is"),
+                                )
+                            } else {
+                                (
+                                    crate::i18n::gettext(locale, "Turn off"),
+                                    crate::i18n::gettext(locale, "Stop translating replies"),
+                                )
+                            };
+                            if strip_link(ui, &label, palette.secondary, &tooltip).clicked() {
+                                app.actions.push(Action::SetReplyLanguage {
+                                    chat: chat.id.clone(),
+                                    language: None,
+                                });
+                            }
+                            if edited {
+                                ui.add_space(8.0);
+                                if strip_link(
+                                    ui,
+                                    &crate::i18n::gettext(locale, "Translate again"),
+                                    palette.accent,
+                                    &crate::i18n::gettext(
+                                        locale,
+                                        "Throw my changes away and translate what I wrote",
+                                    ),
+                                )
+                                .clicked()
+                                {
+                                    app.actions.push(Action::EditDraftTranslation(None));
+                                }
+                            }
+                        });
+                    },
+                );
+                ui.add_space(3.0);
+                let hint = |ui: &mut egui::Ui, text: &str| {
+                    widgets::rich_text(ui, text, theme::regular(13.5), palette.secondary);
+                };
+                let Some(into) = into.as_deref() else {
+                    hint(
+                        ui,
+                        &crate::i18n::gettext(locale, "Pick the language this chat gets."),
+                    );
+                    return;
+                };
+                if edited {
+                    if let Some(text) = app
+                        .draft_translation
+                        .as_mut()
+                        .and_then(|translation| translation.edited.as_mut())
+                    {
+                        let edit = egui::TextEdit::multiline(text)
+                            .id(edit_id)
+                            .font(theme::regular(BODY_SIZE))
+                            .text_color(palette.text)
+                            .desired_rows(1)
+                            .desired_width(inner)
+                            .show(ui);
+                        let focus = edit_id.with("focus");
+                        if ui
+                            .ctx()
+                            .data(|data| data.get_temp::<bool>(focus).unwrap_or(false))
+                        {
+                            edit.response.request_focus();
+                            ui.ctx().data_mut(|data| data.remove::<bool>(focus));
+                        }
+                    }
+                    return;
+                }
+                match state {
+                    None => hint(
+                        ui,
+                        &crate::i18n::gettext(locale, "Write in your language: it goes out in {}.")
+                            .replace("{}", &name(into)),
+                    ),
+                    Some(DraftState::Translating) => {
+                        for share in [1.0, 0.6] {
+                            ui.add_space(5.0);
+                            let (rect, _) =
+                                ui.allocate_exact_size(vec2(inner * share, 10.0), Sense::hover());
+                            ui.painter().rect_filled(
+                                rect,
+                                CornerRadius::same(5),
+                                palette.accent.linear_multiply(0.18),
+                            );
+                        }
+                    }
+                    Some(DraftState::Failed) => {
+                        if strip_link(
+                            ui,
+                            &crate::i18n::gettext(locale, "Couldn't translate · click to retry"),
+                            palette.danger,
+                            "",
+                        )
+                        .clicked()
+                        {
+                            app.actions.push(Action::EditDraftTranslation(None));
+                        }
+                    }
+                    Some(DraftState::Ready(text)) => {
+                        let line = widgets::line(
+                            ui,
+                            &text,
+                            theme::regular(BODY_SIZE),
+                            palette.text,
+                            inner,
+                            usize::MAX,
+                        );
+                        let (rect, response) = ui.allocate_exact_size(line.size(), Sense::click());
+                        if ui.is_rect_visible(rect) {
+                            line.paint(ui, rect.min, palette.text);
+                        }
+                        let response = response
+                            .on_hover_cursor(egui::CursorIcon::Text)
+                            .on_hover_text(crate::i18n::gettext(locale, "Click to change it"));
+                        if response.clicked() {
+                            ui.ctx()
+                                .data_mut(|data| data.insert_temp(edit_id.with("focus"), true));
+                            app.actions.push(Action::EditDraftTranslation(Some(text)));
+                        }
+                    }
+                }
+            });
+        let rect = frame.response.rect;
+        ui.painter().rect_filled(
+            Rect::from_min_size(rect.min, vec2(BAR, rect.height())),
+            CornerRadius {
+                nw: 6,
+                sw: 6,
+                ne: 0,
+                se: 0,
+            },
+            palette.accent,
+        );
+    });
+    strip_gap(ui);
+}
+
 fn composer_tools_menu(app: &mut App, chat: &Chat, plus: &egui::Response) {
     let id = plus.id.with("composer-tools");
     let mut open = app.composer_tools_open;
@@ -2380,12 +2810,32 @@ fn composer_tools_menu(app: &mut App, chat: &Chat, plus: &egui::Response) {
         }
     }
     let mut draw_open = open;
+    // Replies in a chat whose others write a language read here, or that
+    // nobody has written in yet.
+    let another_language =
+        app.settings.translation(app.locale).is_some() && app.reply_language(&chat.id).is_none();
     if draw_open && !picker_open {
         egui::Popup::menu(plus)
             .id(id)
             .open_bool(&mut draw_open)
             .close_behavior(egui::PopupCloseBehavior::CloseOnClick)
-            .width(190.0)
+            .width(if another_language {
+                // As wide as the row's icon, label and padding need.
+                let label = plus.ctx.fonts_mut(|fonts| {
+                    fonts
+                        .layout_no_wrap(
+                            crate::i18n::gettext(app.locale, "Write in another language…")
+                                .into_owned(),
+                            theme::regular(13.5),
+                            Color32::WHITE,
+                        )
+                        .size()
+                        .x
+                });
+                (label + 60.0).max(190.0)
+            } else {
+                190.0
+            })
             .frame(widgets::menu_frame(&app.palette))
             .show(|ui| {
                 let send_files = crate::i18n::gettext(app.locale, "Send files");
@@ -2412,6 +2862,14 @@ fn composer_tools_menu(app: &mut App, chat: &Chat, plus: &egui::Response) {
                 if widgets::menu_item(ui, &app.palette, Some(Icon::ListChecks), &create_poll) {
                     app.actions
                         .push(Action::ShowDialog(Dialog::CreatePoll(chat.id.clone())));
+                }
+                if another_language {
+                    ui.separator();
+                    let another = crate::i18n::gettext(app.locale, "Write in another language…");
+                    if widgets::menu_item(ui, &app.palette, Some(Icon::Languages), &another) {
+                        app.actions
+                            .push(Action::ChooseReplyLanguage(chat.id.clone()));
+                    }
                 }
             });
     }
@@ -10329,10 +10787,21 @@ fn interactive_buttons(
     ui.spacing_mut().item_spacing.y = spacing;
 }
 
+/// The hash a message's translation is asked and kept under: what we
+/// wrote, for a message we sent.
+fn translation_source(message: &Message, text: &str, want: u64) -> u64 {
+    if message.from_me {
+        crate::translate::written_hash(text)
+    } else {
+        crate::translate::request_hash(text, want)
+    }
+}
+
 /// The translation to draw beside a received message's text, asking for
 /// one the first time the message is drawn and again after an edit or a
-/// change of languages. Nothing is drawn for text in a language read here,
-/// nor before the worker has said which language it is in.
+/// change of languages, or what we wrote beside a message we sent
+/// translated. Nothing is drawn for text in a language read here, nor
+/// before the worker has said which language it is in.
 fn translation<'a>(
     view: &View<'a>,
     message: &Message,
@@ -10340,10 +10809,10 @@ fn translation<'a>(
     actions: &mut Vec<Action>,
 ) -> Option<&'a crate::translate::Outcome> {
     let (translations, want) = view.translations?;
-    if message.from_me || text.trim().is_empty() {
+    if text.trim().is_empty() {
         return None;
     }
-    let source = crate::translate::request_hash(text, want);
+    let source = translation_source(message, text, want);
     match translations.get(&(message.chat.clone(), message.id.clone())) {
         Some((asked, outcome)) if *asked == source => outcome
             .as_ref()
@@ -10353,6 +10822,7 @@ fn translation<'a>(
                 chat: message.chat.clone(),
                 id: message.id.clone(),
                 text: text.to_owned(),
+                from_me: message.from_me,
             });
             None
         }
@@ -10370,8 +10840,12 @@ fn shows_translation(view: &View<'_>, message: &Message) -> bool {
     };
     matches!(
         translations.get(&(message.chat.clone(), message.id.clone())),
-        Some((asked, Some(crate::translate::Outcome::Translated { .. } | crate::translate::Outcome::Translating { .. })))
-            if *asked == crate::translate::request_hash(text, want)
+        Some((asked, Some(
+            crate::translate::Outcome::Translated { .. }
+            | crate::translate::Outcome::Translating { .. }
+            | crate::translate::Outcome::Written { .. },
+        )))
+            if *asked == translation_source(message, text, want)
     )
 }
 
@@ -10419,21 +10893,26 @@ fn translated_body(
         .x
     };
     let translated = match outcome {
-        crate::translate::Outcome::Translated { text, .. } => natural(text),
+        crate::translate::Outcome::Translated { text, .. }
+        | crate::translate::Outcome::Written { text, .. } => natural(text),
         _ => 0.0,
     };
     let column = (natural(text).max(translated) + 20.0).clamp(TRANSLATION_COLUMN.min(most), most);
-    let original = view
-        .translations
-        .and_then(|(translations, _)| translations.get(&(message.chat.clone(), message.id.clone())))
-        .and_then(|(_, outcome)| match outcome {
-            Some(
-                crate::translate::Outcome::Translated { from, .. }
-                | crate::translate::Outcome::Translating { from },
-            ) => Some(from.as_str()),
-            _ => None,
-        })
-        .unwrap_or_default();
+    // The message's own language: what it was written in, or for one we
+    // sent translated, what it went out in.
+    let name = match outcome {
+        crate::translate::Outcome::Translated { from, .. }
+        | crate::translate::Outcome::Translating { from } => {
+            crate::i18n::gettext(view.locale, crate::translate::language_name(from)).into_owned()
+        }
+        crate::translate::Outcome::Written { sent_in, .. } => {
+            crate::i18n::gettext(view.locale, "Sent in {}").replace(
+                "{}",
+                &crate::i18n::gettext(view.locale, crate::translate::language_name(sent_in)),
+            )
+        }
+        _ => String::new(),
+    };
     ui.allocate_ui_with_layout(
         vec2(2.0 * column + TRANSLATION_GAP, 0.0),
         Layout::left_to_right(Align::Min),
@@ -10443,8 +10922,6 @@ fn translated_body(
                 ui.set_width(column);
                 // Padded as the box beside it is, so the lines start level.
                 ui.add_space(6.0);
-                let name =
-                    crate::i18n::gettext(view.locale, crate::translate::language_name(original));
                 widgets::rich_text(ui, &name, theme::semibold(12.0), view.palette.secondary);
                 ui.add_space(3.0);
                 rich_body(ui, view, message, text, column, None, Some(column), actions);
@@ -10488,21 +10965,40 @@ fn translation_box(
         })
         .show(ui, |ui| {
             ui.set_width(inner);
+            // Left to right in our own right-aligned bubbles too.
             let heading = |ui: &mut egui::Ui, icon: Icon, label: &str| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 5.0;
-                    theme::icon(ui, icon, 14.0, accent);
-                    widgets::rich_text(ui, label, theme::semibold(12.0), accent);
-                })
+                ui.allocate_ui_with_layout(
+                    vec2(inner, 0.0),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0;
+                        theme::icon(ui, icon, 14.0, accent);
+                        widgets::rich_text(ui, label, theme::semibold(12.0), accent);
+                    },
+                )
                 .response
             };
-            match outcome {
-                Outcome::Translated { from, text } => {
-                    let label = crate::i18n::gettext(view.locale, "Translated from {}").replace(
+            let (icon, label, shown) = match outcome {
+                Outcome::Translated { from, text } => (
+                    Icon::Languages,
+                    crate::i18n::gettext(view.locale, "Translated from {}").replace(
                         "{}",
                         &crate::i18n::gettext(view.locale, crate::translate::language_name(from)),
-                    );
-                    heading(ui, Icon::Languages, &label);
+                    ),
+                    Some(text),
+                ),
+                Outcome::Written { text, .. } => (
+                    Icon::Lock,
+                    crate::i18n::gettext(view.locale, "You wrote · only on this computer")
+                        .into_owned(),
+                    Some(text),
+                ),
+                _ => (Icon::Languages, String::new(), None),
+            };
+            match outcome {
+                Outcome::Translated { .. } | Outcome::Written { .. } => {
+                    let text = shown.map_or("", String::as_str);
+                    heading(ui, icon, &label);
                     ui.add_space(2.0);
                     let line = widgets::line(
                         ui,
@@ -10545,6 +11041,7 @@ fn translation_box(
                             chat: message.chat.clone(),
                             id: message.id.clone(),
                             text: text.to_owned(),
+                            from_me: message.from_me,
                         });
                     }
                 }
@@ -14548,6 +15045,72 @@ END:VCARD"
     }
 
     #[test]
+    fn a_sent_message_asks_for_what_was_written_and_draws_it_beside() {
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        with_still_view(|still| {
+            let text = "Jo porto el pa";
+            let mut message = crate::archive::tests::message("1@s.whatsapp.net", "m1", 0, true);
+            message.content = Content::Text {
+                text: text.into(),
+                preview: None,
+            };
+            let draw = |view: &View<'_>| {
+                let mut actions = Vec::new();
+                let mut footer_space = Some(Rect::NOTHING);
+                let mut output = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            vec2(1000.0, 300.0),
+                        )),
+                        ..Default::default()
+                    },
+                    |ui| footer_space = content(ui, view, &message, 600.0, 40.0, &mut actions),
+                );
+                output.textures_delta.clear();
+                (actions, footer_space)
+            };
+            let mut translations = HashMap::new();
+            let (actions, _) = draw(&View {
+                translations: Some((&translations, 7)),
+                ..*still
+            });
+            assert!(
+                matches!(
+                    actions.as_slice(),
+                    [Action::Translate { from_me: true, .. }]
+                ),
+                "{actions:?}"
+            );
+            translations.insert(
+                (message.chat.clone(), message.id.clone()),
+                (
+                    crate::translate::written_hash(text),
+                    Some(crate::translate::Outcome::Written {
+                        sent_in: "ca".into(),
+                        text: "Yo llevo el pan".into(),
+                    }),
+                ),
+            );
+            // Another choice of languages leaves what was written alone.
+            for want in [7, 8] {
+                let view = View {
+                    translations: Some((&translations, want)),
+                    ..*still
+                };
+                assert!(shows_translation(&view, &message));
+                let (actions, footer_space) = draw(&view);
+                assert!(actions.is_empty(), "{actions:?}");
+                assert!(
+                    footer_space.is_none(),
+                    "the time goes below the two columns"
+                );
+            }
+        });
+    }
+
+    #[test]
     fn a_received_text_asks_once_for_its_translation_and_then_draws_it() {
         let ctx = egui::Context::default();
         crate::theme::install(&ctx);
@@ -14668,14 +15231,22 @@ END:VCARD"
             };
             assert_eq!(asks(&draw(&view, &message).0), 1);
 
-            // Our own messages are never translated.
+            // Our own messages are never translated: they ask only for what
+            // we wrote, if they went out translated.
             message.from_me = true;
             translations.clear();
             let view = View {
                 translations: Some((&translations, WANT)),
                 ..*still
             };
-            assert_eq!(asks(&draw(&view, &message).0), 0);
+            let (actions, _) = draw(&view, &message);
+            assert!(
+                matches!(
+                    actions.as_slice(),
+                    [Action::Translate { from_me: true, .. }]
+                ),
+                "{actions:?}"
+            );
         });
     }
 

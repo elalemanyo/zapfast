@@ -8169,12 +8169,13 @@ impl Worker {
             } => self.poll_voted(chat, message, choices, at, result),
             Command::PollDecoded { vote, choices } => self.poll_decoded(vote, choices),
             Command::SendText {
+                written,
                 chat,
                 text,
                 quoting,
                 mentions,
                 preview,
-            } => self.send_text(chat, text, quoting, mentions, preview),
+            } => self.send_text(chat, text, quoting, mentions, preview, written),
             Command::FetchLinkPreview { url } => self.fetch_link_preview(url),
             Command::SendLocation {
                 chat,
@@ -8211,7 +8212,14 @@ impl Worker {
                 id,
                 text,
                 want,
-            } => self.translate(chat, id, text, want),
+                from_me,
+            } => self.translate(chat, id, text, want, from_me),
+            Command::TranslateDraft {
+                request,
+                text,
+                into,
+                read,
+            } => self.translate_draft(request, text, into, read),
             Command::Translated {
                 chat,
                 id,
@@ -10780,6 +10788,7 @@ impl Worker {
         quoting: Option<crate::model::ReplyTarget>,
         mentions: Vec<String>,
         preview: Option<crate::model::ComposedPreview>,
+        written: Option<crate::model::Written>,
     ) {
         let (context, shown) = match self.quote_target(&chat, quoting.as_ref()) {
             Ok(Some((context, shown))) => (Some(context), Some(shown)),
@@ -10797,6 +10806,7 @@ impl Worker {
         if self.wants_mention_all(&chat, &text) {
             crate::mentions::push_everyone_id(&mut mentions);
         }
+        let written = written.map(|written| (crate::translate::written_hash(&text), written));
         let (mut message, content, thumbnail) =
             self.compose_text(text, context, &mentions, preview);
         let expiration = self.apply_ephemeral(&chat, &mut message);
@@ -10822,6 +10832,9 @@ impl Worker {
             thumbnail,
         };
         self.store_message(row, Some(message.encode_to_vec()), None);
+        if let Some((source, written)) = written {
+            self.keep_written(&chat, &id, source, written);
+        }
         tokio::spawn(send_outgoing(
             client,
             self.commands.clone(),
@@ -18727,6 +18740,7 @@ mod tests {
         let (mut worker, events, _, _) = receipt_tests::worker();
         worker
             .handle_command(Command::SendText {
+                written: None,
                 chat: "fixture@newsletter".into(),
                 text: "Fixture".into(),
                 quoting: None,
@@ -26892,6 +26906,7 @@ mod receipt_tests {
         vec![
             (
                 Command::SendText {
+                    written: None,
                     chat: PEER.into(),
                     text: "Reply fixture".into(),
                     quoting: quoting.clone(),
