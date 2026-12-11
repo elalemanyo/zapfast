@@ -80,6 +80,7 @@ pub fn respond(app: &mut App) {
                 quoting,
                 mentions,
                 preview,
+                written: _,
             } => {
                 let quoted = quoting.and_then(|id| quote(app, &chat, id));
                 let (content, thumbnail) = match preview {

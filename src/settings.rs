@@ -1087,6 +1087,9 @@ pub struct AccountSettings {
     /// Community JIDs collapsed to their header row in the Communities tab.
     #[serde(default)]
     pub collapsed_communities: Vec<String>,
+    /// Chats whose replies go out translated, and the language each goes
+    /// out in (ISO 639-1): the reader turned it on in the composer.
+    pub reply_languages: std::collections::BTreeMap<String, String>,
 }
 
 /// Reads a theme that may be unreadable here (a choice a newer release
@@ -1156,6 +1159,7 @@ impl Default for AccountSettings {
             theme: None,
             pinned_communities: Vec::new(),
             collapsed_communities: Vec::new(),
+            reply_languages: std::collections::BTreeMap::new(),
         }
     }
 }
@@ -1177,6 +1181,7 @@ impl AccountSettings {
             theme: Some(settings.account_theme()),
             pinned_communities: Vec::new(),
             collapsed_communities: Vec::new(),
+            reply_languages: std::collections::BTreeMap::new(),
         }
     }
 
