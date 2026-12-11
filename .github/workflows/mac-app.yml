@@ -1,8 +1,9 @@
 name: Mac app
 
 # Builds ZapFast.app for trying a branch on a Mac without a release: on each
-# push to the translation branch (Intel, which Apple Silicon Macs run through
-# Rosetta, since Apple Silicon runners are often out of capacity), or on demand from the
+# push to the translation branch (both Apple Silicon and Intel, which Apple
+# Silicon Macs also run through Rosetta, since Apple Silicon runners are often
+# out of capacity), or on demand from the
 # Actions tab once this file is on the default branch. The app is ad-hoc
 # signed, not notarized: the first time, open it with right-click > Open (or
 # run `xattr -dr com.apple.quarantine ZapFast.app`).
@@ -28,10 +29,14 @@ env:
 
 jobs:
   app:
-    name: ZapFast.app (${{ inputs.architecture || 'x86_64' }})
+    name: ZapFast.app (${{ matrix.architecture }})
+    strategy:
+      fail-fast: false
+      matrix:
+        architecture: ${{ fromJSON(inputs.architecture && format('["{0}"]', inputs.architecture) || '["arm64", "x86_64"]') }}
     # Each architecture builds on its own kind of Mac: ct2rs-sys picks its
     # compiler flags from the build machine, so it cannot cross-compile.
-    runs-on: ${{ inputs.architecture == 'arm64' && 'macos-latest' || 'macos-15-intel' }}
+    runs-on: ${{ matrix.architecture == 'arm64' && 'macos-latest' || 'macos-15-intel' }}
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v7
@@ -39,7 +44,7 @@ jobs:
 
       - name: Build
         env:
-          ARCHITECTURE: ${{ inputs.architecture || 'x86_64' }}
+          ARCHITECTURE: ${{ matrix.architecture }}
         run: |
           test "$(uname -m)" = "$ARCHITECTURE"
           cargo build --locked --release
@@ -57,7 +62,7 @@ jobs:
 
       - uses: actions/upload-artifact@v7
         with:
-          name: ZapFast-${{ inputs.architecture || 'x86_64' }}
+          name: ZapFast-${{ matrix.architecture }}
           path: out/*.zip
           if-no-files-found: error
           retention-days: 14
