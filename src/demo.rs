@@ -1388,74 +1388,122 @@ fn interactive_sample(app: &mut App, with_image: bool) {
 
 /// The first chat with only its last two messages: a conversation shorter
 /// than the view, which sits at its bottom.
-/// The `translation` page: a chat in Catalan read in Spanish, with a
-/// received message's translation, a sent message beside what was written
-/// for it, and a reply being written in Spanish to go out in Catalan.
-fn translation_sample(app: &mut App) {
+/// A conversation for the `translation` pages: the language the others
+/// write, the one the reader reads, and the lines, as (incoming, its
+/// translation) or (sent, what the reader wrote), then the draft and its
+/// translation.
+struct TranslationScript {
+    theirs: &'static str,
+    ours: &'static str,
+    lines: [(bool, &'static str, &'static str); 3],
+    draft: (&'static str, &'static str),
+}
+
+/// A Valencian group read in Spanish.
+const CATALAN_SCRIPT: TranslationScript = TranslationScript {
+    theirs: "ca",
+    ours: "es",
+    lines: [
+        (
+            false,
+            "Qui porta el pa i la beguda dissabte?",
+            "¿Quién trae el pan y la bebida el sábado?",
+        ),
+        (
+            true,
+            "Jo porte el pa i el vi. A quina hora quedem per a muntar les taules?",
+            "Yo llevo el pan y el vino. ¿A qué hora quedamos para montar las mesas?",
+        ),
+        (
+            false,
+            "A les nou, per favor! I si plou ho fem dins del poliesportiu.",
+            "¡A las nueve, por favor! Y si llueve lo hacemos dentro del polideportivo.",
+        ),
+    ],
+    draft: (
+        "Perfecto, nos vemos a las nueve.",
+        "Perfecte, ens veiem a les nou.",
+    ),
+};
+
+/// A German chat read in English.
+const GERMAN_SCRIPT: TranslationScript = TranslationScript {
+    theirs: "de",
+    ours: "en",
+    lines: [
+        (
+            false,
+            "Wer bringt am Samstag das Brot und die Getränke mit?",
+            "Who is bringing the bread and the drinks on Saturday?",
+        ),
+        (
+            true,
+            "Ich bringe das Brot und den Wein mit. Wann treffen wir uns zum Aufbauen?",
+            "I'll bring the bread and the wine. What time do we meet to set up?",
+        ),
+        (
+            false,
+            "Um neun, bitte! Und wenn es regnet, machen wir es in der Turnhalle.",
+            "At nine, please! And if it rains, we'll do it in the gym.",
+        ),
+    ],
+    draft: (
+        "Perfect, see you at nine.",
+        "Perfekt, wir sehen uns um neun.",
+    ),
+};
+
+/// The `translation` pages: a chat in another language, with received
+/// messages' translations, a sent message beside what was written for it,
+/// and a reply being written in the reader's language to go out in theirs.
+fn translation_sample(app: &mut App, script: &TranslationScript) {
     use crate::translate::Outcome;
     app.settings.translate_messages = true;
-    app.settings.read_languages = vec!["es".into()];
+    app.settings.read_languages = vec![script.ours.into()];
     let Some(want) = app.settings.translation(app.locale).map(|want| want.key()) else {
         return;
     };
     let id = SAMPLES[0].id;
     let now = crate::util::now();
-    let translated = |text: &str| Outcome::Translated {
-        from: "ca".into(),
-        text: text.into(),
-    };
-    let rows = [
-        (
-            "translation-1",
-            false,
-            "Qui porta el pa i la beguda dissabte?",
-            translated("¿Quién trae el pan y la bebida el sábado?"),
-        ),
-        (
-            "translation-2",
-            true,
-            "Jo porte el pa i el vi. A quina hora quedem per a muntar les taules?",
-            Outcome::Written {
-                sent_in: "ca".into(),
-                text: "Yo llevo el pan y el vino. ¿A qué hora quedamos para montar las mesas?"
-                    .into(),
-            },
-        ),
-        (
-            "translation-3",
-            false,
-            "A les nou, per favor! I si plou ho fem dins del poliesportiu.",
-            translated("¡A las nueve, por favor! Y si llueve lo hacemos dentro del polideportivo."),
-        ),
-    ];
-    for (index, (message_id, from_me, text, outcome)) in rows.into_iter().enumerate() {
+    for (index, (from_me, text, other)) in script.lines.into_iter().enumerate() {
+        let message_id = format!("translation-{}", index + 1);
         let Some(conversation) = app.conversations.get_mut(id) else {
             return;
         };
         conversation.messages.push(message(
             id,
-            message_id,
+            &message_id,
             from_me,
             now - 60 + index as i64 * 20,
             Content::text(text.to_owned()),
         ));
-        let source = if from_me {
-            crate::translate::written_hash(text)
+        let (source, outcome) = if from_me {
+            (
+                crate::translate::written_hash(text),
+                Outcome::Written {
+                    sent_in: script.theirs.into(),
+                    text: other.into(),
+                },
+            )
         } else {
-            crate::translate::request_hash(text, want)
+            (
+                crate::translate::request_hash(text, want),
+                Outcome::Translated {
+                    from: script.theirs.into(),
+                    text: other.into(),
+                },
+            )
         };
-        app.translations.insert(
-            (id.to_owned(), message_id.to_owned()),
-            (source, Some(outcome)),
-        );
+        app.translations
+            .insert((id.to_owned(), message_id), (source, Some(outcome)));
     }
     app.account_mut()
         .settings
         .reply_languages
-        .insert(id.to_owned(), "ca".to_owned());
+        .insert(id.to_owned(), script.theirs.to_owned());
     app.open_chat = Some(id.into());
-    app.composer = "Perfecto, nos vemos a las nueve.".into();
-    app.show_draft_translation("Perfecte, ens veiem a les nou.");
+    app.composer = script.draft.0.into();
+    app.show_draft_translation(script.draft.1);
     app.typing.clear();
     app.scroll_to_bottom = true;
 }
@@ -2304,16 +2352,35 @@ pub fn apply_flags(app: &mut App, page: Option<&str>) {
                 }
             }
             "phone-menu" => phone_menu_sample(app),
-            "translation" => translation_sample(app),
+            "translation" | "translation-german" => translation_sample(
+                app,
+                if part == "translation" {
+                    &CATALAN_SCRIPT
+                } else {
+                    &GERMAN_SCRIPT
+                },
+            ),
+            // For screenshots: the composer without its shortcut hints.
+            "no-hints" => app.settings.show_shortcut_hints = false,
             // A chat whose replies go out as written: the plus menu offers
             // "Write in another language…", and then its language is asked.
-            "translation-menu" | "translation-choose" => {
-                translation_sample(app);
+            "translation-menu"
+            | "translation-choose"
+            | "translation-german-menu"
+            | "translation-german-choose" => {
+                translation_sample(
+                    app,
+                    if part.contains("german") {
+                        &GERMAN_SCRIPT
+                    } else {
+                        &CATALAN_SCRIPT
+                    },
+                );
                 let chat = SAMPLES[0].id.to_owned();
                 app.account_mut().settings.reply_languages.remove(&chat);
                 app.composer.clear();
                 app.draft_translation = None;
-                if part == "translation-menu" {
+                if part.ends_with("-menu") {
                     app.composer_tools_open = true;
                 } else {
                     app.reply_choosing = Some(chat);
@@ -10541,6 +10608,7 @@ mod tests {
             "translation,light",
             "translation-menu",
             "translation-choose",
+            "translation-german",
             "camera,light",
             "camera-failed",
             "link-preview",
