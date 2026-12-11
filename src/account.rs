@@ -24,7 +24,7 @@ use crate::settings::AccountSettings;
 pub(crate) const AVATAR_REVALIDATE: Duration = Duration::from_secs(15 * 60);
 
 /// Received messages asked to be translated, by chat and message id: the hash
-/// of the text asked about (`crate::translate::source_hash`) and the outcome,
+/// of the request (`crate::translate::request_hash`) and the outcome,
 /// `None` while the worker is at it.
 pub type Translations = HashMap<(ChatId, String), (u64, Option<crate::translate::Outcome>)>;
 
@@ -148,7 +148,7 @@ pub struct Account {
     pub interactive_sending: HashSet<(ChatId, String)>,
     /// Received messages asked to be translated this session, by chat and
     /// message id: the hash of the text asked about
-    /// (`crate::translate::source_hash`) and the outcome, `None` while the
+    /// (`crate::translate::request_hash`) and the outcome, `None` while the
     /// worker is at it.
     pub translations: Translations,
     pub group_saving: HashSet<ChatId>,
