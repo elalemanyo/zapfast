@@ -281,15 +281,17 @@ pub enum Command {
         result: Result<Option<(PathBuf, crate::archive::chat_export::Counts)>, String>,
     },
     /// Translates a received message on this computer when it is in a
-    /// language with a model (`crate::translate`); answered by
+    /// language `want` does not read (`crate::translate`); answered by
     /// [`Event::Translation`]. `text` is the message's text as drawn.
     Translate {
         chat: ChatId,
         id: String,
         text: String,
+        want: crate::translate::Want,
     },
-    /// Internal: the translation thread finished `Translate`. `source` is
-    /// the hash of the text it was given.
+    /// Internal: the translation thread's word on `Translate`, once it knows
+    /// the language and again when done. `source` is the request's hash
+    /// (`crate::translate::request_hash`).
     Translated {
         chat: ChatId,
         id: String,
@@ -1365,7 +1367,7 @@ pub enum Event {
     /// The phone's "Disable link previews", sent at start and on every change.
     LinkPreviewsDisabled(bool),
     /// What became of a message's [`Command::Translate`]. `source` is the
-    /// hash of the text it was asked about.
+    /// request's hash (`crate::translate::request_hash`).
     Translation {
         chat: ChatId,
         id: String,

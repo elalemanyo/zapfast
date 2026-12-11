@@ -2801,9 +2801,10 @@ struct View<'a> {
     copy_rows: Option<&'a std::sync::Mutex<Vec<crate::transcript::Row>>>,
     /// How far this chat's downloading attachments have got, by message.
     download_progress: Option<&'a HashMap<String, u8>>,
-    /// This account's translations (`Account::translations`) while
-    /// Settings translates messages; `None` while it does not.
-    translations: Option<&'a crate::account::Translations>,
+    /// This account's translations (`Account::translations`) and the key of
+    /// what is asked of them (`crate::translate::Want::key`) while Settings
+    /// translates messages; `None` while it does not.
+    translations: Option<(&'a crate::account::Translations, u64)>,
 }
 
 /// How far `message`'s attachment download has got, once the worker has said.
@@ -3294,7 +3295,10 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat, under: f32) {
         copy_rows: (!app.selection.as_ref().is_some_and(|(id, _)| *id == chat.id))
             .then_some(app.copy_rows.as_ref()),
         download_progress: app.download_progress.get(&chat.id),
-        translations: app.settings.translate_messages.then_some(&app.translations),
+        translations: app
+            .settings
+            .translation(app.locale)
+            .map(|want| (&app.translations, want.key())),
     };
     let mut actions = Vec::new();
     let mut anchored = false;
@@ -5207,13 +5211,20 @@ fn bubble(
     } else {
         WHATSAPP_WIDTH_SHARE
     };
-    let max_width = ((ui.available_width() * share).min(if carousel { 920.0 } else { 560.0 })
-        - if with_avatar {
-            SENDER_AVATAR + 8.0
-        } else {
-            0.0
-        })
-    .max(0.0);
+    let wide = carousel || shows_translation(view, message);
+    let share = if wide && !carousel {
+        share.max(0.9)
+    } else {
+        share
+    };
+    let max_width =
+        ((ui.available_width() * share).min(if wide { TRANSLATED_MAX_WIDTH } else { 560.0 })
+            - if with_avatar {
+                SENDER_AVATAR + 8.0
+            } else {
+                0.0
+            })
+        .max(0.0);
     // Register the empty strip beside the bubble from its previous rect, before
     // the row, so the avatar, the bubble, and the reactions win clicks, and the
     // text wins drags. A drag that starts here, off the text, sweeps messages
@@ -7711,7 +7722,10 @@ pub(crate) fn list_menu(
         account_receipts_off: app.account_receipts_off,
         copy_rows: Some(app.copy_rows.as_ref()),
         download_progress: app.download_progress.get(&chat.id),
-        translations: app.settings.translate_messages.then_some(&app.translations),
+        translations: app
+            .settings
+            .translation(app.locale)
+            .map(|want| (&app.translations, want.key())),
         selecting: false,
         motion_playing: None,
         starred: marks.starred.then_some(&stars),
@@ -8854,8 +8868,7 @@ fn content(
             match translation(view, message, text, actions) {
                 Some(outcome) => {
                     // The time and ticks go on a row of their own below.
-                    rich_body(ui, view, message, text, width, None, span, actions);
-                    translation_note(ui, view, message, text, outcome, width, actions);
+                    translated_body(ui, view, message, text, outcome, width, span, actions);
                     None
                 }
                 None => rich_body(ui, view, message, text, width, Some(reserve), span, actions),
@@ -10316,21 +10329,21 @@ fn interactive_buttons(
     ui.spacing_mut().item_spacing.y = spacing;
 }
 
-/// The translation to draw under a received message's text, asking for one
-/// the first time the message is drawn and again after an edit. Only a
-/// finished translation or a failed one is drawn: while the worker is at it,
-/// and for text in a language read here, nothing is.
+/// The translation to draw beside a received message's text, asking for
+/// one the first time the message is drawn and again after an edit or a
+/// change of languages. Nothing is drawn for text in a language read here,
+/// nor before the worker has said which language it is in.
 fn translation<'a>(
     view: &View<'a>,
     message: &Message,
     text: &str,
     actions: &mut Vec<Action>,
 ) -> Option<&'a crate::translate::Outcome> {
-    let translations = view.translations?;
+    let (translations, want) = view.translations?;
     if message.from_me || text.trim().is_empty() {
         return None;
     }
-    let source = crate::translate::source_hash(text);
+    let source = crate::translate::request_hash(text, want);
     match translations.get(&(message.chat.clone(), message.id.clone())) {
         Some((asked, outcome)) if *asked == source => outcome
             .as_ref()
@@ -10346,8 +10359,108 @@ fn translation<'a>(
     }
 }
 
-/// A message's translation below its text, or a retry when it failed.
-fn translation_note(
+/// Whether `message` is drawn with its translation beside it, which gives
+/// its bubble the room of two columns.
+fn shows_translation(view: &View<'_>, message: &Message) -> bool {
+    let Some((translations, want)) = view.translations else {
+        return false;
+    };
+    let Content::Text { text, .. } = &message.content else {
+        return false;
+    };
+    matches!(
+        translations.get(&(message.chat.clone(), message.id.clone())),
+        Some((asked, Some(crate::translate::Outcome::Translated { .. } | crate::translate::Outcome::Translating { .. })))
+            if *asked == crate::translate::request_hash(text, want)
+    )
+}
+
+/// The narrowest column the original and its translation are drawn side
+/// by side in; a narrower bubble puts the translation below.
+const TRANSLATION_COLUMN: f32 = 220.0;
+const TRANSLATION_GAP: f32 = 10.0;
+/// The widest bubble of a message drawn beside its translation.
+pub(crate) const TRANSLATED_MAX_WIDTH: f32 = 920.0;
+
+/// A received message's text with its translation: side by side when the
+/// bubble has room for two columns, like a diff, so each line can be checked
+/// against the original; the translation below it otherwise.
+#[allow(clippy::too_many_arguments)]
+fn translated_body(
+    ui: &mut egui::Ui,
+    view: &View<'_>,
+    message: &Message,
+    text: &str,
+    outcome: &crate::translate::Outcome,
+    width: f32,
+    span: Option<f32>,
+    actions: &mut Vec<Action>,
+) {
+    let failed = matches!(outcome, crate::translate::Outcome::Failed);
+    if failed || width < 2.0 * TRANSLATION_COLUMN + TRANSLATION_GAP {
+        rich_body(ui, view, message, text, width, None, span, actions);
+        ui.add_space(6.0);
+        translation_box(ui, view, message, text, outcome, width, actions);
+        return;
+    }
+    // Each column is as wide as the wider text needs, so a short message
+    // keeps a short bubble.
+    let most = (width - TRANSLATION_GAP) / 2.0;
+    let natural = |text: &str| {
+        widgets::line(
+            ui,
+            text,
+            theme::regular(BODY_SIZE),
+            view.palette.text,
+            most,
+            usize::MAX,
+        )
+        .size()
+        .x
+    };
+    let translated = match outcome {
+        crate::translate::Outcome::Translated { text, .. } => natural(text),
+        _ => 0.0,
+    };
+    let column = (natural(text).max(translated) + 20.0).clamp(TRANSLATION_COLUMN.min(most), most);
+    let original = view
+        .translations
+        .and_then(|(translations, _)| translations.get(&(message.chat.clone(), message.id.clone())))
+        .and_then(|(_, outcome)| match outcome {
+            Some(
+                crate::translate::Outcome::Translated { from, .. }
+                | crate::translate::Outcome::Translating { from },
+            ) => Some(from.as_str()),
+            _ => None,
+        })
+        .unwrap_or_default();
+    ui.allocate_ui_with_layout(
+        vec2(2.0 * column + TRANSLATION_GAP, 0.0),
+        Layout::left_to_right(Align::Min),
+        |ui| {
+            ui.spacing_mut().item_spacing.x = TRANSLATION_GAP;
+            ui.allocate_ui_with_layout(vec2(column, 0.0), Layout::top_down(Align::Min), |ui| {
+                ui.set_width(column);
+                // Padded as the box beside it is, so the lines start level.
+                ui.add_space(6.0);
+                let name =
+                    crate::i18n::gettext(view.locale, crate::translate::language_name(original));
+                widgets::rich_text(ui, &name, theme::semibold(12.0), view.palette.secondary);
+                ui.add_space(3.0);
+                rich_body(ui, view, message, text, column, None, Some(column), actions);
+            });
+            ui.allocate_ui_with_layout(vec2(column, 0.0), Layout::top_down(Align::Min), |ui| {
+                ui.set_width(column);
+                translation_box(ui, view, message, text, outcome, column, actions);
+            });
+        },
+    );
+}
+
+/// The translation in a tinted box with an accent bar and the translate
+/// icon, so it cannot be taken for part of the message; while it is being
+/// made, two placeholder lines; when it failed, a retry.
+fn translation_box(
     ui: &mut egui::Ui,
     view: &View<'_>,
     message: &Message,
@@ -10356,44 +10469,99 @@ fn translation_note(
     width: f32,
     actions: &mut Vec<Action>,
 ) {
+    use crate::translate::Outcome;
+    const BAR: f32 = 3.0;
     let palette = view.palette;
-    ui.add_space(4.0);
-    match outcome {
-        crate::translate::Outcome::Translated { from, text } => {
-            let label = crate::i18n::gettext(view.locale, "Translated from {}").replace(
-                "{}",
-                &crate::i18n::gettext(view.locale, crate::translate::language_name(from)),
-            );
-            widgets::rich_text(ui, &label, theme::regular(12.0), palette.secondary);
-            ui.add_space(2.0);
-            let line = widgets::line(
-                ui,
-                text,
-                theme::regular(BODY_SIZE),
-                palette.text,
-                width,
-                usize::MAX,
-            );
-            let (rect, _) = ui.allocate_exact_size(line.size(), Sense::hover());
-            if ui.is_rect_visible(rect) {
-                line.paint(ui, rect.min, palette.text);
+    let (tint, accent) = match outcome {
+        Outcome::Failed => (palette.danger.linear_multiply(0.1), palette.danger),
+        _ => (palette.accent.linear_multiply(0.12), palette.accent),
+    };
+    let inner = (width - BAR - 16.0).max(1.0);
+    let frame = Frame::new()
+        .fill(tint)
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(Margin {
+            left: (BAR + 8.0) as i8,
+            right: 8,
+            top: 5,
+            bottom: 7,
+        })
+        .show(ui, |ui| {
+            ui.set_width(inner);
+            let heading = |ui: &mut egui::Ui, icon: Icon, label: &str| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    theme::icon(ui, icon, 14.0, accent);
+                    widgets::rich_text(ui, label, theme::semibold(12.0), accent);
+                })
+                .response
+            };
+            match outcome {
+                Outcome::Translated { from, text } => {
+                    let label = crate::i18n::gettext(view.locale, "Translated from {}").replace(
+                        "{}",
+                        &crate::i18n::gettext(view.locale, crate::translate::language_name(from)),
+                    );
+                    heading(ui, Icon::Languages, &label);
+                    ui.add_space(2.0);
+                    let line = widgets::line(
+                        ui,
+                        text,
+                        theme::regular(BODY_SIZE),
+                        palette.text,
+                        inner,
+                        usize::MAX,
+                    );
+                    let (rect, _) = ui.allocate_exact_size(line.size(), Sense::hover());
+                    if ui.is_rect_visible(rect) {
+                        line.paint(ui, rect.min, palette.text);
+                    }
+                }
+                Outcome::Translating { from } => {
+                    let label = crate::i18n::gettext(view.locale, "Translating from {}…").replace(
+                        "{}",
+                        &crate::i18n::gettext(view.locale, crate::translate::language_name(from)),
+                    );
+                    heading(ui, Icon::Languages, &label);
+                    for share in [1.0, 0.6] {
+                        ui.add_space(6.0);
+                        let (rect, _) =
+                            ui.allocate_exact_size(vec2(inner * share, 10.0), Sense::hover());
+                        ui.painter().rect_filled(
+                            rect,
+                            CornerRadius::same(5),
+                            palette.accent.linear_multiply(0.18),
+                        );
+                    }
+                }
+                Outcome::Failed => {
+                    let label =
+                        crate::i18n::gettext(view.locale, "Couldn't translate · click to retry");
+                    let response = heading(ui, Icon::CircleAlert, &label)
+                        .interact(Sense::click())
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                    if response.clicked() {
+                        actions.push(Action::Translate {
+                            chat: message.chat.clone(),
+                            id: message.id.clone(),
+                            text: text.to_owned(),
+                        });
+                    }
+                }
+                Outcome::Untranslated => {}
             }
-        }
-        crate::translate::Outcome::Failed => {
-            let label = crate::i18n::gettext(view.locale, "Couldn't translate · click to retry");
-            let response = widgets::rich_text(ui, &label, theme::regular(12.0), palette.secondary)
-                .interact(Sense::click())
-                .on_hover_cursor(egui::CursorIcon::PointingHand);
-            if response.clicked() {
-                actions.push(Action::Translate {
-                    chat: message.chat.clone(),
-                    id: message.id.clone(),
-                    text: text.to_owned(),
-                });
-            }
-        }
-        crate::translate::Outcome::Untranslated => {}
-    }
+        });
+    let rect = frame.response.rect;
+    ui.painter().rect_filled(
+        Rect::from_min_size(rect.min, vec2(BAR, rect.height())),
+        CornerRadius {
+            nw: 6,
+            sw: 6,
+            ne: 0,
+            se: 0,
+        },
+        accent,
+    );
 }
 
 /// Draws formatted message text. `reserve` leaves footer space on the last
@@ -14391,22 +14559,25 @@ END:VCARD"
                 preview: None,
             };
             let key = (message.chat.clone(), message.id.clone());
-            let draw = |view: &View<'_>, message: &Message| {
+            // What Settings asks of translations (`Want::key`).
+            const WANT: u64 = 7;
+            let draw_at = |view: &View<'_>, message: &Message, width: f32| {
                 let mut actions = Vec::new();
                 let mut footer_space = Some(Rect::NOTHING);
                 let mut output = ctx.run_ui(
                     egui::RawInput {
                         screen_rect: Some(Rect::from_min_size(
                             egui::Pos2::ZERO,
-                            vec2(400.0, 300.0),
+                            vec2(1000.0, 300.0),
                         )),
                         ..Default::default()
                     },
-                    |ui| footer_space = content(ui, view, message, 300.0, 40.0, &mut actions),
+                    |ui| footer_space = content(ui, view, message, width, 40.0, &mut actions),
                 );
                 output.textures_delta.clear();
                 (actions, footer_space)
             };
+            let draw = |view: &View<'_>, message: &Message| draw_at(view, message, 300.0);
             let asks = |actions: &[Action]| {
                 actions
                     .iter()
@@ -14420,7 +14591,7 @@ END:VCARD"
             let mut translations = HashMap::new();
             let (actions, footer_space) = draw(
                 &View {
-                    translations: Some(&translations),
+                    translations: Some((&translations, WANT)),
                     ..*still
                 },
                 &message,
@@ -14432,13 +14603,36 @@ END:VCARD"
             );
 
             // Waiting: no second request.
-            let source = crate::translate::source_hash(text);
+            let source = crate::translate::request_hash(text, WANT);
             translations.insert(key.clone(), (source, None));
             let view = View {
-                translations: Some(&translations),
+                translations: Some((&translations, WANT)),
                 ..*still
             };
             assert_eq!(asks(&draw(&view, &message).0), 0);
+
+            // Translating: a placeholder box below, no second request.
+            translations.insert(
+                key.clone(),
+                (
+                    source,
+                    Some(crate::translate::Outcome::Translating { from: "ca".into() }),
+                ),
+            );
+            let view = View {
+                translations: Some((&translations, WANT)),
+                ..*still
+            };
+            let (actions, footer_space) = draw(&view, &message);
+            assert_eq!(asks(&actions), 0);
+            assert!(footer_space.is_none(), "the time goes below the box");
+
+            // Another choice of languages asks again.
+            let view = View {
+                translations: Some((&translations, WANT + 1)),
+                ..*still
+            };
+            assert_eq!(asks(&draw(&view, &message).0), 1);
 
             // Translated: drawn below the text, with the time on its own row.
             translations.insert(
@@ -14452,15 +14646,20 @@ END:VCARD"
                 ),
             );
             let view = View {
-                translations: Some(&translations),
+                translations: Some((&translations, WANT)),
                 ..*still
             };
+            assert!(shows_translation(&view, &message));
             let (actions, footer_space) = draw(&view, &message);
             assert_eq!(asks(&actions), 0);
             assert!(
                 footer_space.is_none(),
                 "the time goes below the translation"
             );
+            // With room for two columns, side by side.
+            let (actions, footer_space) = draw_at(&view, &message, 600.0);
+            assert_eq!(asks(&actions), 0);
+            assert!(footer_space.is_none());
 
             // An edit asks again.
             message.content = Content::Text {
@@ -14473,7 +14672,7 @@ END:VCARD"
             message.from_me = true;
             translations.clear();
             let view = View {
-                translations: Some(&translations),
+                translations: Some((&translations, WANT)),
                 ..*still
             };
             assert_eq!(asks(&draw(&view, &message).0), 0);

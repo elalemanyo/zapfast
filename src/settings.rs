@@ -532,9 +532,13 @@ pub struct Settings {
     /// The last choice of the new-contact dialog's "Save to phone" box, which
     /// starts the next one and applies when a contact is renamed.
     pub save_contacts_to_phone: bool,
-    /// Translate received Catalan messages into Spanish on this computer
-    /// (`crate::translate`); the model downloads the first time it is needed.
+    /// Translate received messages in languages not in `read_languages` on
+    /// this computer (`crate::translate`); a model downloads the first time
+    /// it is needed.
     pub translate_messages: bool,
+    /// The languages the reader reads (ISO 639-1), translations going into
+    /// the first that has a way in. Empty means the interface's language.
+    pub read_languages: Vec<String>,
     /// Legacy plaintext code, accepted once and rewritten as a verifier.
     #[serde(skip_serializing)]
     pub chat_lock_code: Option<String>,
@@ -606,6 +610,7 @@ impl Default for Settings {
             download_updates_automatically: false,
             save_contacts_to_phone: true,
             translate_messages: false,
+            read_languages: Vec::new(),
             voice_speed: 1.0,
             pause_other_media: true,
             pause_media_while_recording: None,
@@ -639,6 +644,27 @@ pub const BUILT_IN_GIPHY_KEY: Option<&str> = match option_env!("ZAPFAST_GIPHY_KE
 };
 
 impl Settings {
+    /// The languages the reader reads: their choice, or else the
+    /// interface's language.
+    pub fn read_languages(&self, locale: crate::i18n::Locale) -> Vec<String> {
+        if !self.read_languages.is_empty() {
+            return self.read_languages.clone();
+        }
+        let tag = serde_json::to_value(locale)
+            .ok()
+            .and_then(|tag| tag.as_str().map(str::to_owned))
+            .unwrap_or_default();
+        vec![tag.split('-').next().unwrap_or("en").to_owned()]
+    }
+
+    /// What translating asks for, while it is on.
+    pub fn translation(&self, locale: crate::i18n::Locale) -> Option<crate::translate::Want> {
+        if !self.translate_messages {
+            return None;
+        }
+        crate::translate::Want::new(&self.read_languages(locale))
+    }
+
     pub fn wallpaper_color_for(&self, dark: bool) -> WallpaperColor {
         if dark {
             self.dark_wallpaper_color

@@ -20,7 +20,7 @@ On Linux:
 | Stickers and packs | `~/.local/state/zapfast/accounts/<id>/stickers/` | Plain WebP files; each pack is a folder |
 | Wallpaper image | `~/.local/state/zapfast/accounts/<id>/wallpaper.jpg` | Copy of the chosen picture (or `.png`, `.webp`, `.gif`) |
 | Attachments, avatars | `~/.cache/zapfast/accounts/<id>/` | Safe to delete; available files download again when viewed |
-| Translation model | `~/.cache/zapfast/translation/` | Only with **Translate Catalan messages into Spanish** on; safe to delete, downloads again when needed |
+| Translation models | `~/.cache/zapfast/translation/` | Only with **Translate messages** on; safe to delete, download again when needed |
 | Last run's log | `~/.local/state/zapfast/zapfast.log` | `--verbose` for more |
 | The run before's log | `~/.local/state/zapfast/zapfast.previous.log` | Kept for one more start |
 | Crash log | `~/.local/state/zapfast/panic.log` | Safe to delete |
@@ -187,17 +187,27 @@ name or description, in the interface language or in English.
   whose phone has not sent its own **Keep chats archived**; once a phone has,
   ZapFast follows the phone for that account. It does not change the phone's
   setting.
-- **Translate Catalan messages into Spanish**: off by default. When on, a
-  received text message ZapFast recognises as Catalan (Valencian included)
-  shows a Spanish translation under it, made on this computer. Messages in
-  other languages, and lines too short to tell, are left alone. The first time
-  one is needed, ZapFast downloads the translation model (OPUS-MT, about
-  140 MB) from Hugging Face into the cache, checks each file against its
-  known hash, and keeps it; the message's text never leaves the computer.
-  Translations are kept in the encrypted archive with their message, and an
-  edited message is translated again. Only messages that come into view are
-  translated. If the model cannot be downloaded, the message offers to try
-  again.
+- **Translate messages**: off by default. When on, a received text message
+  in a language that isn't under **Languages I read** shows a translation
+  into the first language there, made on this computer: beside the original
+  when the window is wide enough, below it otherwise, in a tinted box marked
+  with the language it came from. **Languages I read** starts with the
+  interface's language; click a language to translate into it, or the cross to
+  take it away. ZapFast tells these languages apart: Arabic, Basque, Catalan
+  (Valencian included), Chinese, Dutch, English, French, German, Italian,
+  Polish, Portuguese, Russian, Spanish, Turkish and Ukrainian. Messages in
+  other languages, and lines too short to tell, are left alone. Translations
+  can go into each of them except Polish, Portuguese and Turkish.
+
+  The first time a pair of languages is needed, ZapFast downloads its
+  translation model (OPUS-MT, 75 to 300 MB) from Hugging Face into the cache,
+  checks each file against its known hash, and keeps it. A pair with no model
+  of its own is translated through English, with two models. Settings lists
+  the models already downloaded. The message's text never leaves the
+  computer. Translations are kept in the encrypted archive with their
+  message, and an edited message, or a change of languages, is translated
+  again. Only messages that come into view are translated. If a model cannot
+  be downloaded, the message offers to try again.
 - **Pause other media while recording or playing**: pause music and videos in
   other apps while you record, or while a voice message, audio, or video plays
   with sound, and resume them afterwards. Linux and Windows only.

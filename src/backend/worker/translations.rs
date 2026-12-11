@@ -9,8 +9,14 @@ use crate::model::ChatId;
 use crate::translate::Outcome;
 
 impl Worker {
-    pub(super) fn translate(&mut self, chat: ChatId, id: String, text: String) {
-        let source = crate::translate::source_hash(&text);
+    pub(super) fn translate(
+        &mut self,
+        chat: ChatId,
+        id: String,
+        text: String,
+        want: crate::translate::Want,
+    ) {
+        let source = crate::translate::request_hash(&text, want.key());
         match self.archive.translation(&chat, &id, source) {
             Ok(Some(translation)) => {
                 self.emit(Event::Translation {
@@ -31,10 +37,11 @@ impl Worker {
         let waker = self.waker.clone();
         crate::translate::submit(
             text,
+            want,
             Box::new(move |outcome| {
                 let _ = commands.send(Command::Translated {
-                    chat,
-                    id,
+                    chat: chat.clone(),
+                    id: id.clone(),
                     source,
                     outcome,
                 });

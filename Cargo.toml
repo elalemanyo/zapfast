@@ -127,7 +127,7 @@ jiff = "1.0"
 # CTranslate2 runs an OPUS-MT model on the CPU. ruy is CTranslate2's portable
 # CPU backend, built from source with the C++ compiler and cmake (already a
 # build dependency for libopus); nothing is linked from the system.
-lingua = { version = "1.8", default-features = false, features = ["catalan", "english", "french", "german", "italian", "portuguese", "spanish"] }
+lingua = { version = "1.8", default-features = false, features = ["arabic", "basque", "catalan", "chinese", "dutch", "english", "french", "german", "italian", "polish", "portuguese", "russian", "spanish", "turkish", "ukrainian"] }
 ct2rs = { version = "0.12", default-features = false, features = ["sentencepiece", "ruy"] }
 # Treats joined emoji as one grapheme. Already included through egui.
 unicode-segmentation = "1"

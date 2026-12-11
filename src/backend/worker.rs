@@ -8206,7 +8206,12 @@ impl Worker {
                     limit,
                 });
             }
-            Command::Translate { chat, id, text } => self.translate(chat, id, text),
+            Command::Translate {
+                chat,
+                id,
+                text,
+                want,
+            } => self.translate(chat, id, text, want),
             Command::Translated {
                 chat,
                 id,

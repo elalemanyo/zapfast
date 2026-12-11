@@ -8533,17 +8533,26 @@ impl App {
                 self.backend.send(Command::DownloadMotion { chat, message });
             }
             Action::Translate { chat, id, text } => {
-                if !self.settings.translate_messages {
+                let Some(want) = self.settings.translation(self.locale) else {
                     return;
-                }
-                let source = crate::translate::source_hash(&text);
+                };
+                let source = crate::translate::request_hash(&text, want.key());
                 let key = (chat.clone(), id.clone());
-                // A bubble drawn twice before its request is applied asks twice.
-                if self.translations.get(&key) == Some(&(source, None)) {
+                // A bubble drawn twice before its request is applied asks
+                // twice, and one being translated needs no second ask.
+                if let Some((asked, None | Some(crate::translate::Outcome::Translating { .. }))) =
+                    self.translations.get(&key)
+                    && *asked == source
+                {
                     return;
                 }
                 self.translations.insert(key, (source, None));
-                self.backend.send(Command::Translate { chat, id, text });
+                self.backend.send(Command::Translate {
+                    chat,
+                    id,
+                    text,
+                    want,
+                });
             }
             Action::Download {
                 manual,

@@ -484,12 +484,19 @@ fn sections(app: &App) -> Vec<Section> {
         |settings| &mut settings.history_prefetch,
     );
     chats.toggle(
-        translated(locale, "Translate Catalan messages into Spanish"),
+        translated(locale, "Translate messages"),
         translated(
             locale,
-            "Translated on this computer. The first time, a 140 MB language model downloads from Hugging Face.",
+            "Messages in other languages get a translation beside the original. Everything is translated on this computer: the first time a new language turns up, its model downloads from Hugging Face.",
         ),
         |settings| &mut settings.translate_messages,
+    );
+    chats.block(
+        vec![
+            translated(locale, "Languages I read"),
+            translated(locale, "Translate messages"),
+        ],
+        read_languages,
     );
     // macOS has no public API to pause other apps' media.
     if crate::media_pause::SUPPORTED {
@@ -1276,6 +1283,168 @@ fn language_picker(ui: &mut egui::Ui, app: &mut App) {
             }
         });
     theme::reveal_focus(&response.response);
+}
+
+/// The languages the reader reads, as chips: the outlined first one is the
+/// one translations go into, a click on another puts it first, and the cross
+/// takes one away. Below, what is downloaded. Shown while translating is on.
+fn read_languages(ui: &mut egui::Ui, app: &mut App) {
+    if !app.settings.translate_messages {
+        return;
+    }
+    let palette = app.palette;
+    let locale = app.locale;
+    let mut read = app.settings.read_languages(locale);
+    let want = crate::translate::Want::new(&read);
+    let name = |code: &str| crate::i18n::gettext(locale, crate::translate::language_name(code));
+    let mut changed = false;
+    widgets::rich_text(
+        ui,
+        &crate::i18n::gettext(locale, "Languages I read"),
+        theme::medium(14.0),
+        palette.text,
+    );
+    ui.add_space(6.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+        let mut first = None;
+        let mut remove = None;
+        for (index, code) in read.iter().enumerate() {
+            let into = want.as_ref().is_some_and(|want| want.into == *code);
+            let frame = egui::Frame::new()
+                .fill(palette.accent.linear_multiply(0.12))
+                .stroke(if into {
+                    egui::Stroke::new(1.5, palette.accent)
+                } else {
+                    egui::Stroke::NONE
+                })
+                .corner_radius(egui::CornerRadius::same(14))
+                .inner_margin(egui::Margin {
+                    left: 12,
+                    right: 4,
+                    top: 3,
+                    bottom: 3,
+                })
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 2.0;
+                        let label =
+                            widgets::rich_text(ui, &name(code), theme::regular(14.0), palette.text);
+                        if !into && crate::translate::can_translate_into(code) {
+                            let label = label
+                                .interact(egui::Sense::click())
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text(
+                                    crate::i18n::gettext(locale, "Translate into {}")
+                                        .replace("{}", &name(code)),
+                                );
+                            if label.clicked() {
+                                first = Some(index);
+                            }
+                        }
+                        if read.len() > 1
+                            && theme::icon_button(
+                                ui,
+                                Icon::X,
+                                14.0,
+                                palette.secondary,
+                                palette.text,
+                                &crate::i18n::gettext(locale, "Remove"),
+                            )
+                            .clicked()
+                        {
+                            remove = Some(index);
+                        }
+                    });
+                });
+            let _ = frame;
+        }
+        let missing: Vec<&str> = crate::translate::LANGUAGES
+            .iter()
+            .map(|(code, ..)| *code)
+            .filter(|code| !read.iter().any(|read| read == code))
+            .collect();
+        if !missing.is_empty() {
+            let mut added = None;
+            let response = egui::ComboBox::from_id_salt("read_languages_add")
+                .selected_text(crate::i18n::gettext(locale, "Add language"))
+                .width(160.0)
+                .show_ui(ui, |ui| {
+                    let mut names: Vec<(&str, String)> = missing
+                        .iter()
+                        .map(|code| (*code, name(code).into_owned()))
+                        .collect();
+                    names.sort_by(|a, b| a.1.cmp(&b.1));
+                    for (code, shown) in names {
+                        if theme_option(ui, &palette, &shown, false) {
+                            added = Some(code.to_owned());
+                        }
+                    }
+                });
+            theme::reveal_focus(&response.response);
+            if let Some(code) = added {
+                read.push(code);
+                changed = true;
+            }
+        }
+        if let Some(index) = first {
+            let code = read.remove(index);
+            read.insert(0, code);
+            changed = true;
+        }
+        if let Some(index) = remove {
+            read.remove(index);
+            changed = true;
+        }
+    });
+    ui.add_space(6.0);
+    let mut hint = match &want {
+        Some(want) => {
+            crate::i18n::gettext(locale, "Translated into {}.").replace("{}", &name(&want.into))
+        }
+        None => crate::i18n::gettext(
+            locale,
+            "Messages can't be translated into these languages yet: add another.",
+        )
+        .into_owned(),
+    };
+    let downloaded: Vec<String> = crate::translate::downloaded()
+        .into_iter()
+        .map(|model| {
+            let source = match model.source {
+                "mul" => crate::i18n::gettext(locale, "Other languages"),
+                code => name(code),
+            };
+            format!(
+                "{source} → {} ({} MB)",
+                name(model.target),
+                model.size.div_ceil(1_000_000)
+            )
+        })
+        .collect();
+    if !downloaded.is_empty() {
+        hint.push(' ');
+        hint.push_str(
+            &crate::i18n::gettext(locale, "Downloaded: {}.").replace("{}", &downloaded.join(", ")),
+        );
+    }
+    let line = widgets::line(
+        ui,
+        &hint,
+        theme::regular(12.5),
+        palette.secondary,
+        ui.available_width(),
+        usize::MAX,
+    );
+    let (rect, _) = ui.allocate_exact_size(line.size(), egui::Sense::hover());
+    if ui.is_rect_visible(rect) {
+        line.paint(ui, rect.min, palette.secondary);
+    }
+    ui.add_space(10.0);
+    if changed {
+        app.settings.read_languages = read;
+        app.actions.push(Action::SettingsChanged);
+    }
 }
 
 /// Wallpaper colour picker and live preview.

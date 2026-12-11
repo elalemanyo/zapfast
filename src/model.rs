@@ -3102,9 +3102,8 @@ pub enum Action {
         chat: ChatId,
         message: String,
     },
-    /// Translate a received message when it is in a language read here
-    /// through a model only (`crate::translate`); `text` is what the bubble
-    /// draws. Also a click on a failed translation, to try again.
+    /// Translate a received message when it is in a language the reader
+    /// does not read (`crate::translate`); `text` is what the bubble draws. Also a click on a failed translation, to try again.
     Translate {
         chat: ChatId,
         id: String,
