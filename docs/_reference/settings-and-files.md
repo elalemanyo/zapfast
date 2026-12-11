@@ -208,6 +208,18 @@ name or description, in the interface language or in English.
   message, and an edited message, or a change of languages, is translated
   again. Only messages that come into view are translated. If a model cannot
   be downloaded, the message offers to try again.
+
+  Replies can go out translated too. In a chat whose others write a language
+  you don't read, the composer has a translate button; in any other chat,
+  **+** has **Write in another language…**, which asks for the language. Once
+  it is on, a strip above the field shows the translation of what you type,
+  made a moment after you stop typing, and Send reads **Send in** and the
+  language. Click the translation to correct it before sending. The chat
+  gets only the translation; what you wrote stays beside your message in the
+  encrypted archive on this computer, and nowhere else. Each chat remembers
+  its language until you turn it off. Replies cannot go out in Portuguese or
+  Turkish, for want of a model. Captions and voice messages are sent as they
+  are.
 - **Pause other media while recording or playing**: pause music and videos in
   other apps while you record, or while a voice message, audio, or video plays
   with sound, and resume them afterwards. Linux and Windows only.

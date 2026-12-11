@@ -365,6 +365,7 @@ mod tests {
         worker.blocklist.ids = Some([PEER.into()].into());
         worker
             .handle_command(Command::SendText {
+                written: None,
                 chat: PEER.into(),
                 text: "Fixture draft".into(),
                 quoting: None,

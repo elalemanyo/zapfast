@@ -9,13 +9,17 @@
 //! checked against its SHA-256 before it is used. Message text never leaves
 //! the machine.
 //!
+//! The other way, [`submit_draft`] translates what the reader is writing
+//! into a chat's language, for them to check before they send it.
+//!
 //! One thread does the work for every account, a message at a time, so a chat
-//! full of messages never takes more than that thread's cores.
+//! full of messages never takes more than that thread's cores. The draft
+//! being written goes first, and only its newest text.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock, mpsc};
+use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use lingua::{Language, LanguageDetector, LanguageDetectorBuilder};
@@ -134,6 +138,10 @@ pub enum Outcome {
     Translated { from: String, text: String },
     /// A model or the translation failed.
     Failed,
+    /// A message we sent translated: `text` is what we wrote, and the
+    /// message went out in the language `sent_in` names (ISO 639-1). It is
+    /// kept on this computer only.
+    Written { sent_in: String, text: String },
 }
 
 /// The English name of a language in [`LANGUAGES`], for the interface to
@@ -156,6 +164,34 @@ pub fn can_translate_into(code: &str) -> bool {
 /// it stale.
 pub fn request_hash(text: &str, want: u64) -> u64 {
     fnv(want, text)
+}
+
+/// The hash the archive keeps beside what we wrote for a message we sent
+/// translated, of the text that went out: an edit changes it, and what we
+/// wrote no longer matches the message.
+pub fn written_hash(sent: &str) -> u64 {
+    fnv(fnv(0xcbf2_9ce4_8422_2325, "written\u{1f}"), sent)
+}
+
+/// A hash of a draft and the language it is to go out in, to tell the
+/// translation of the text in the composer from that of an earlier one.
+pub fn draft_hash(text: &str, into: &str) -> u64 {
+    fnv(
+        fnv(0xcbf2_9ce4_8422_2325, &format!("draft\u{1f}{into}\u{1f}")),
+        text,
+    )
+}
+
+/// The languages a draft can go out in when the reader writes in `own`:
+/// every language there is a way into from it but `own` itself, by name.
+pub fn draft_languages(own: &str) -> Vec<&'static str> {
+    let mut codes: Vec<&'static str> = LANGUAGES
+        .iter()
+        .map(|(code, ..)| *code)
+        .filter(|code| *code != own && route(own, code).is_some())
+        .collect();
+    codes.sort_by_key(|code| language_name(code));
+    codes
 }
 
 /// FNV-1a, from `hash`.
@@ -219,6 +255,32 @@ fn plan(text: &str, want: &Want) -> Option<(&'static str, Vec<&'static Model>)> 
     Some((from, route(from, &want.into)?))
 }
 
+/// The language a draft is written in and the models that take it into
+/// `into`. The reader writes in a language they read, so a draft lingua
+/// cannot place, or places in a language they don't read, is taken to be in
+/// `read`'s first. No models: it is in `into` already.
+fn plan_draft(
+    text: &str,
+    into: &str,
+    read: &[String],
+) -> Option<(&'static str, Vec<&'static Model>)> {
+    let own = |code: &str| code == into || read.iter().any(|read| read == code);
+    let from = match detect(text).filter(|code| own(code)) {
+        Some(code) => code,
+        None => {
+            let first = read.first()?;
+            LANGUAGES
+                .iter()
+                .map(|(code, ..)| *code)
+                .find(|code| code == first)?
+        }
+    };
+    if from == into {
+        return Some((from, Vec::new()));
+    }
+    Some((from, route(from, into)?))
+}
+
 /// The words of `text` that say something about its language: links and
 /// mentions say nothing.
 fn prose(text: &str) -> String {
@@ -266,32 +328,112 @@ static DOWNLOADED: Mutex<Option<Vec<usize>>> = Mutex::new(None);
 
 type Report = Box<dyn FnMut(Outcome) + Send>;
 
+/// What a job asks.
+enum Ask {
+    /// A received message, translated when `Want` does not read it.
+    Read(Want),
+    /// A draft, to go out in `into`; `read` is what the reader reads.
+    Write { into: String, read: Vec<String> },
+}
+
 struct Job {
     text: String,
-    want: Want,
+    ask: Ask,
     report: Report,
+}
+
+/// The jobs waiting: the newest draft, which goes first, and received
+/// messages in the order they came.
+#[derive(Default)]
+struct Waiting {
+    draft: Option<Job>,
+    messages: VecDeque<Job>,
+}
+
+struct Queue {
+    waiting: Mutex<Waiting>,
+    ready: Condvar,
+}
+
+impl Queue {
+    fn take(&self) -> Job {
+        let mut waiting = self.waiting.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(job) = waiting
+                .draft
+                .take()
+                .or_else(|| waiting.messages.pop_front())
+            {
+                return job;
+            }
+            waiting = self.ready.wait(waiting).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+fn queue() -> Option<&'static Queue> {
+    static QUEUE: OnceLock<Option<&'static Queue>> = OnceLock::new();
+    *QUEUE.get_or_init(|| {
+        let queue: &'static Queue = Box::leak(Box::new(Queue {
+            waiting: Mutex::new(Waiting::default()),
+            ready: Condvar::new(),
+        }));
+        match std::thread::Builder::new()
+            .name("translate".into())
+            .spawn(move || run(queue))
+        {
+            Ok(_) => Some(queue),
+            Err(error) => {
+                log::warn!("translation thread not started: {error}");
+                None
+            }
+        }
+    })
 }
 
 /// Queues `text` for translation as `want` asks. `report` is called on the
 /// translation thread: with [`Outcome::Translating`] once the language is
 /// known, then with the outcome.
-pub fn submit(text: String, want: Want, report: Report) {
-    static QUEUE: OnceLock<Mutex<mpsc::Sender<Job>>> = OnceLock::new();
-    let queue = QUEUE.get_or_init(|| {
-        let (sender, receiver) = mpsc::channel();
-        if let Err(error) = std::thread::Builder::new()
-            .name("translate".into())
-            .spawn(move || run(receiver))
-        {
-            log::warn!("translation thread not started: {error}");
-        }
-        Mutex::new(sender)
-    });
-    let job = Job { text, want, report };
-    if let Err(mpsc::SendError(mut job)) = queue.lock().unwrap_or_else(|e| e.into_inner()).send(job)
-    {
-        (job.report)(Outcome::Failed);
-    }
+pub fn submit(text: String, want: Want, mut report: Report) {
+    let Some(queue) = queue() else {
+        report(Outcome::Failed);
+        return;
+    };
+    let job = Job {
+        text,
+        ask: Ask::Read(want),
+        report,
+    };
+    queue
+        .waiting
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .messages
+        .push_back(job);
+    queue.ready.notify_one();
+}
+
+/// Queues a draft for translation into `into` ahead of every received
+/// message, in place of an earlier draft not yet started, which is never
+/// answered. `read` is what the reader reads, the draft's language among
+/// them. `report` is called as for [`submit`]; a draft already in `into`
+/// comes back as it is.
+pub fn submit_draft(text: String, into: String, read: Vec<String>, mut report: Report) {
+    let Some(queue) = queue() else {
+        report(Outcome::Failed);
+        return;
+    };
+    let job = Job {
+        text,
+        ask: Ask::Write { into, read },
+        report,
+    };
+    queue
+        .waiting
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .draft = Some(job);
+    queue.ready.notify_one();
 }
 
 type Loaded = ct2rs::Translator<ct2rs::tokenizers::auto::Tokenizer>;
@@ -344,12 +486,20 @@ impl Translators {
     }
 }
 
-fn run(jobs: mpsc::Receiver<Job>) {
+fn run(queue: &Queue) {
     let mut translators = Translators::default();
-    for mut job in jobs {
-        let Some((from, models)) = plan(&job.text, &job.want) else {
-            (job.report)(Outcome::Untranslated);
-            continue;
+    loop {
+        let mut job = queue.take();
+        let planned = match &job.ask {
+            Ask::Read(want) => plan(&job.text, want).ok_or(Outcome::Untranslated),
+            Ask::Write { into, read } => plan_draft(&job.text, into, read).ok_or(Outcome::Failed),
+        };
+        let (from, models) = match planned {
+            Ok(planned) => planned,
+            Err(outcome) => {
+                (job.report)(outcome);
+                continue;
+            }
         };
         (job.report)(Outcome::Translating {
             from: from.to_owned(),
@@ -585,6 +735,99 @@ mod tests {
         assert!(plan("Mañana no puedo, tengo trabajo", &want).is_none());
         assert!(plan("See you all tomorrow at the station", &want).is_none());
         assert!(plan("Guten Morgen zusammen, wie geht es euch?", &want).is_some());
+    }
+
+    #[test]
+    fn a_draft_goes_from_the_readers_language_into_the_chats() {
+        let read = ["es".to_owned(), "en".to_owned()];
+        let (from, models) = plan_draft("Yo llevo el pan y el vino.", "ca", &read).unwrap();
+        assert_eq!(from, "es");
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].target, "ca");
+        // English is read too: a draft in it goes from English.
+        let (from, _) = plan_draft("See you all tomorrow at the station", "ca", &read).unwrap();
+        assert_eq!(from, "en");
+        // Too short to tell, or in a language not read: the first one read.
+        assert_eq!(plan_draft("Vale", "ca", &read).unwrap().0, "es");
+        assert_eq!(
+            plan_draft("Guten Morgen zusammen, wie geht es euch?", "ca", &read)
+                .unwrap()
+                .0,
+            "es"
+        );
+        // Already in the chat's language: nothing to do.
+        let (from, models) = plan_draft("Bon dia a tots! Com esteu?", "ca", &read).unwrap();
+        assert_eq!(from, "ca");
+        assert!(models.is_empty());
+    }
+
+    #[test]
+    fn drafts_go_into_every_language_there_is_a_way_into_by_name() {
+        let languages = draft_languages("es");
+        assert!(!languages.contains(&"es"));
+        assert!(languages.contains(&"ca"));
+        // No model writes Portuguese or Turkish.
+        assert!(!languages.contains(&"pt"));
+        assert!(!languages.contains(&"tr"));
+        for (code, ..) in LANGUAGES {
+            assert_eq!(
+                languages.contains(code),
+                *code != "es" && route("es", code).is_some(),
+                "{code}"
+            );
+        }
+        assert_eq!(languages[0], "ar");
+        assert!(
+            languages
+                .windows(2)
+                .all(|pair| language_name(pair[0]) < language_name(pair[1]))
+        );
+    }
+
+    #[test]
+    fn the_newest_draft_goes_before_received_messages() {
+        let queue = Queue {
+            waiting: Mutex::new(Waiting::default()),
+            ready: Condvar::new(),
+        };
+        let job = |text: &str, ask: Ask| Job {
+            text: text.into(),
+            ask,
+            report: Box::new(|_| {}),
+        };
+        {
+            let mut waiting = queue.waiting.lock().unwrap();
+            waiting
+                .messages
+                .push_back(job("first", Ask::Read(reads(&["es"]))));
+            waiting
+                .messages
+                .push_back(job("second", Ask::Read(reads(&["es"]))));
+            waiting.draft = Some(job(
+                "old draft",
+                Ask::Write {
+                    into: "ca".into(),
+                    read: vec![],
+                },
+            ));
+            waiting.draft = Some(job(
+                "new draft",
+                Ask::Write {
+                    into: "ca".into(),
+                    read: vec![],
+                },
+            ));
+        }
+        let order: Vec<String> = (0..3).map(|_| queue.take().text).collect();
+        assert_eq!(order, ["new draft", "first", "second"]);
+    }
+
+    #[test]
+    fn written_and_draft_hashes_differ_from_requests() {
+        let spanish = reads(&["es"]).key();
+        assert_ne!(written_hash("Bon dia"), request_hash("Bon dia", spanish));
+        assert_ne!(draft_hash("Hola", "ca"), draft_hash("Hola", "fr"));
+        assert_ne!(draft_hash("Hola", "ca"), draft_hash("Hola!", "ca"));
     }
 
     #[test]
