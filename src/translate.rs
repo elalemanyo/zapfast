@@ -1,16 +1,18 @@
 //! Offline translation of messages written in a language the reader does not
 //! read.
 //!
-//! lingua tells a message's language among those a chat is likely to hold; a
-//! message in a language that has a model into [`TARGET`] is translated on
-//! this computer by CTranslate2 running an OPUS-MT model. The model downloads
-//! once, on first need, from Hugging Face at a pinned revision, and each file
-//! is checked against its SHA-256 before it is used. Message text never leaves
+//! lingua tells a message's language among [`LANGUAGES`]; a message in a
+//! language the reader does not read is translated into the first language
+//! they do ([`Want`]) on this computer, by CTranslate2 running OPUS-MT models:
+//! the pair's own model, or two through English. Each model downloads once,
+//! on first need, from Hugging Face at a pinned revision, and each file is
+//! checked against its SHA-256 before it is used. Message text never leaves
 //! the machine.
 //!
 //! One thread does the work for every account, a message at a time, so a chat
 //! full of messages never takes more than that thread's cores.
 
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock, mpsc};
@@ -19,25 +21,36 @@ use std::time::{Duration, Instant};
 use lingua::{Language, LanguageDetector, LanguageDetectorBuilder};
 use sha2::{Digest, Sha256};
 
-/// The language translations are written in.
-pub const TARGET: &str = "es";
+mod models;
+pub use models::MODELS;
 
-/// The languages a message is told apart from. Each one in the list makes
-/// the guess between its neighbours (Catalan and Spanish above all) sharper.
-const DETECTED: [Language; 7] = [
-    Language::Catalan,
-    Language::English,
-    Language::French,
-    Language::German,
-    Language::Italian,
-    Language::Portuguese,
-    Language::Spanish,
+/// The languages a message is told apart from and translated between: ISO
+/// 639-1 code, lingua's language, English name. Each one makes the app about
+/// 4 MB larger, for lingua's statistics; each one also sharpens the guess
+/// between its neighbours (Catalan and Spanish above all).
+/// `.github/scripts/translation-models.py` lists the same codes.
+pub const LANGUAGES: &[(&str, Language, &str)] = &[
+    ("ar", Language::Arabic, "Arabic"),
+    ("eu", Language::Basque, "Basque"),
+    ("ca", Language::Catalan, "Catalan"),
+    ("zh", Language::Chinese, "Chinese"),
+    ("nl", Language::Dutch, "Dutch"),
+    ("en", Language::English, "English"),
+    ("fr", Language::French, "French"),
+    ("de", Language::German, "German"),
+    ("it", Language::Italian, "Italian"),
+    ("pl", Language::Polish, "Polish"),
+    ("pt", Language::Portuguese, "Portuguese"),
+    ("ru", Language::Russian, "Russian"),
+    ("es", Language::Spanish, "Spanish"),
+    ("tr", Language::Turkish, "Turkish"),
+    ("uk", Language::Ukrainian, "Ukrainian"),
 ];
 
 /// The least confidence lingua must have in a message's language, and the
 /// least lead it must have over the runner-up, before it is translated.
-/// Short Catalan lines ("Molt bé", "Bon dia a tots!") score 0.37 to 0.7.
-const MIN_CONFIDENCE: f64 = 0.3;
+/// Short Catalan lines ("Molt bé", "Bon dia a tots!") score 0.3 to 0.7.
+const MIN_CONFIDENCE: f64 = 0.25;
 const MIN_LEAD: f64 = 0.1;
 /// Fewer letters than this say too little about a language ("ok", "Hola").
 const MIN_LETTERS: usize = 5;
@@ -48,84 +61,138 @@ const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 /// CTranslate2 takes every core by default; a translation is short, and the
 /// interface and the calls need the rest.
 const THREADS: usize = 4;
+/// Models kept loaded at once: a translation through English needs two, and
+/// a chat seldom mixes more than a couple of languages.
+const LOADED: usize = 3;
 
-/// A translation model from one language into [`TARGET`].
+/// A translation model from one language into another, as
+/// `.github/scripts/translation-models.py` pinned it.
 #[derive(Debug)]
 pub struct Model {
-    pub source: Language,
-    /// ISO 639-1 code of `source`.
-    pub code: &'static str,
-    /// Its folder under the model directory.
-    name: &'static str,
+    /// ISO 639-1 code of the language it reads, or `mul` for many.
+    pub source: &'static str,
+    /// ISO 639-1 code of the language it writes.
+    pub target: &'static str,
     repository: &'static str,
     revision: &'static str,
+    /// Its files' size together, in bytes.
+    pub size: u64,
+    /// The token a model writing several languages wants before the text,
+    /// naming the one to write.
+    target_token: Option<&'static str>,
     /// Every file the model needs, with its SHA-256.
     files: &'static [(&'static str, &'static str)],
 }
 
-/// Helsinki-NLP's OPUS-MT Catalan to Spanish (Apache-2.0), as converted for
-/// CTranslate2. About 140 MB.
-pub const MODELS: &[Model] = &[Model {
-    source: Language::Catalan,
-    code: "ca",
-    name: "opus-mt-ca-es",
-    repository: "gaudi/opus-mt-ca-es-ctranslate2",
-    revision: "453ef08ea853a5c807b423653a5635adf1abe043",
-    files: &[
-        (
-            "config.json",
-            "ce02c0c0d02f285d2ff34c80b0867ccb5c4a3b250a275e6d1d2884f5499a6e46",
-        ),
-        (
-            "model.bin",
-            "0a080f0c4d5b95807782b7a652b3a0084b1dd76a239cebe0aef977e675135f16",
-        ),
-        (
-            "shared_vocabulary.json",
-            "70ac55f7686d2f64bdfa1c7090c4e6035f285755b6de76b18cb93b8f4cc5528f",
-        ),
-        (
-            "source.spm",
-            "c061ef6a71834eaaab2499b34371e00544915262ad31fd176c0ae3ac6a0664f9",
-        ),
-        (
-            "target.spm",
-            "c0b7f84fe3a55f0d991968c21e9964f13a5aaaa056dcf791846f5efe7b0cf184",
-        ),
-    ],
-}];
+impl Model {
+    /// Its folder under the model directory.
+    fn folder(&self, dir: &Path) -> PathBuf {
+        dir.join(format!("opus-mt-{}-{}", self.source, self.target))
+            .join(self.revision)
+    }
+}
+
+/// What the reader reads, and so what is translated into what.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Want {
+    /// The language translations are written in.
+    pub into: String,
+    /// Every language the reader reads, `into` among them.
+    pub read: Vec<String>,
+}
+
+impl Want {
+    /// What `read`, in the reader's order, asks for: translations go into
+    /// the first language there is a way to translate into. `None` when
+    /// there is none.
+    pub fn new(read: &[String]) -> Option<Self> {
+        let into = read.iter().find(|code| can_translate_into(code))?;
+        Some(Self {
+            into: into.clone(),
+            read: read.to_vec(),
+        })
+    }
+
+    /// A hash of what is asked, which [`request_hash`] starts from.
+    pub fn key(&self) -> u64 {
+        fnv(
+            0xcbf2_9ce4_8422_2325,
+            &format!("{}\u{1f}{}\u{1f}", self.into, self.read.join(",")),
+        )
+    }
+}
 
 /// What became of a message sent to [`submit`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Outcome {
     /// Written in a language read here, or too short to tell.
     Untranslated,
+    /// In the language `from` names (ISO 639-1), and being translated: its
+    /// model may still be downloading.
+    Translating { from: String },
     /// Translated from the language `from` names (ISO 639-1).
     Translated { from: String, text: String },
-    /// In a language with a model, but the model or the translation failed.
+    /// A model or the translation failed.
     Failed,
 }
 
-/// The English name of a language [`Outcome::Translated`] names, for the
-/// interface to translate.
+/// The English name of a language in [`LANGUAGES`], for the interface to
+/// translate.
 pub fn language_name(code: &str) -> &'static str {
-    match code {
-        "ca" => "Catalan",
-        _ => "another language",
-    }
+    LANGUAGES
+        .iter()
+        .find(|(known, ..)| *known == code)
+        .map_or("another language", |(.., name)| name)
 }
 
-/// A hash of a message's text that stays the same across builds, which the
-/// archive keeps beside a translation to tell when an edit made it stale.
-pub fn source_hash(text: &str) -> u64 {
-    // FNV-1a.
-    text.bytes().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+/// Whether messages can be translated into `code`.
+pub fn can_translate_into(code: &str) -> bool {
+    code == "en" || model("en", code).is_some()
+}
+
+/// A hash of a message's text and what was asked of it ([`Want::key`])
+/// that stays the same across builds, which the archive keeps beside a
+/// translation to tell when an edit, or another choice of languages, made
+/// it stale.
+pub fn request_hash(text: &str, want: u64) -> u64 {
+    fnv(want, text)
+}
+
+/// FNV-1a, from `hash`.
+fn fnv(hash: u64, text: &str) -> u64 {
+    text.bytes().fold(hash, |hash, byte| {
         (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
     })
 }
 
-/// The model that translates `text`, when it is in a language with one.
-pub fn model_for(text: &str) -> Option<&'static Model> {
+fn model(source: &str, target: &str) -> Option<&'static Model> {
+    MODELS
+        .iter()
+        .find(|model| model.source == source && model.target == target)
+}
+
+/// The models that take `from` into `into`, in order: the pair's own, or two
+/// through English.
+pub fn route(from: &str, into: &str) -> Option<Vec<&'static Model>> {
+    if from == into {
+        return None;
+    }
+    if let Some(direct) = model(from, into) {
+        return Some(vec![direct]);
+    }
+    let first = match from {
+        "en" => None,
+        _ => Some(model(from, "en").or_else(|| model("mul", "en"))?),
+    };
+    let second = match into {
+        "en" => None,
+        _ => Some(model("en", into)?),
+    };
+    Some(first.into_iter().chain(second).collect())
+}
+
+/// The language `text` is written in, when lingua is sure enough.
+pub fn detect(text: &str) -> Option<&'static str> {
     let text = prose(text);
     if text.chars().filter(|c| c.is_alphabetic()).count() < MIN_LETTERS {
         return None;
@@ -136,7 +203,20 @@ pub fn model_for(text: &str) -> Option<&'static Model> {
     if confidence < MIN_CONFIDENCE || confidence - runner_up < MIN_LEAD {
         return None;
     }
-    MODELS.iter().find(|model| model.source == language)
+    LANGUAGES
+        .iter()
+        .find(|(_, known, _)| *known == language)
+        .map(|(code, ..)| *code)
+}
+
+/// The language `text` is in and the models that translate it, when it
+/// is in a language `want` does not read.
+fn plan(text: &str, want: &Want) -> Option<(&'static str, Vec<&'static Model>)> {
+    let from = detect(text)?;
+    if want.read.iter().any(|code| code == from) {
+        return None;
+    }
+    Some((from, route(from, &want.into)?))
 }
 
 /// The words of `text` that say something about its language: links and
@@ -150,28 +230,52 @@ fn prose(text: &str) -> String {
 
 fn detector() -> &'static LanguageDetector {
     static DETECTOR: OnceLock<LanguageDetector> = OnceLock::new();
-    DETECTOR.get_or_init(|| LanguageDetectorBuilder::from_languages(&DETECTED).build())
+    DETECTOR.get_or_init(|| {
+        let languages: Vec<Language> = LANGUAGES.iter().map(|(_, language, _)| *language).collect();
+        LanguageDetectorBuilder::from_languages(&languages).build()
+    })
 }
 
 static MODEL_DIR: OnceLock<PathBuf> = OnceLock::new();
 
 /// Where models are kept. Set once at startup; without it nothing downloads
-/// and every message in a language with a model comes back
-/// [`Outcome::Failed`].
+/// and every message to translate comes back [`Outcome::Failed`].
 pub fn set_model_dir(dir: PathBuf) {
     let _ = MODEL_DIR.set(dir);
 }
 
-type Done = Box<dyn FnOnce(Outcome) + Send>;
+/// The models downloaded and checked, for Settings to list. Looked for once,
+/// then kept up to date by the translation thread.
+pub fn downloaded() -> Vec<&'static Model> {
+    let mut known = DOWNLOADED.lock().unwrap_or_else(|e| e.into_inner());
+    known
+        .get_or_insert_with(|| {
+            let Some(dir) = MODEL_DIR.get() else {
+                return Vec::new();
+            };
+            (0..MODELS.len())
+                .filter(|index| MODELS[*index].folder(dir).join(".verified").is_file())
+                .collect()
+        })
+        .iter()
+        .map(|index| &MODELS[*index])
+        .collect()
+}
+
+static DOWNLOADED: Mutex<Option<Vec<usize>>> = Mutex::new(None);
+
+type Report = Box<dyn FnMut(Outcome) + Send>;
 
 struct Job {
     text: String,
-    done: Done,
+    want: Want,
+    report: Report,
 }
 
-/// Queues `text` for translation; `done` is called with the outcome on the
-/// translation thread.
-pub fn submit(text: String, done: Done) {
+/// Queues `text` for translation as `want` asks. `report` is called on the
+/// translation thread: with [`Outcome::Translating`] once the language is
+/// known, then with the outcome.
+pub fn submit(text: String, want: Want, report: Report) {
     static QUEUE: OnceLock<Mutex<mpsc::Sender<Job>>> = OnceLock::new();
     let queue = QUEUE.get_or_init(|| {
         let (sender, receiver) = mpsc::channel();
@@ -183,57 +287,102 @@ pub fn submit(text: String, done: Done) {
         }
         Mutex::new(sender)
     });
-    let job = Job { text, done };
-    if let Err(mpsc::SendError(job)) = queue.lock().unwrap_or_else(|e| e.into_inner()).send(job) {
-        (job.done)(Outcome::Failed);
+    let job = Job { text, want, report };
+    if let Err(mpsc::SendError(mut job)) = queue.lock().unwrap_or_else(|e| e.into_inner()).send(job)
+    {
+        (job.report)(Outcome::Failed);
     }
 }
 
 type Loaded = ct2rs::Translator<ct2rs::tokenizers::auto::Tokenizer>;
 
-fn run(jobs: mpsc::Receiver<Job>) {
-    let mut loaded: Option<(&'static str, Loaded)> = None;
-    let mut unavailable_until: Option<Instant> = None;
-    for job in jobs {
-        let Some(model) = model_for(&job.text) else {
-            (job.done)(Outcome::Untranslated);
-            continue;
-        };
-        if loaded.as_ref().is_none_or(|(name, _)| *name != model.name)
-            && unavailable_until.is_none_or(|until| Instant::now() >= until)
+/// The models loaded, the most recently used last, and when each model
+/// that failed may be tried again.
+#[derive(Default)]
+struct Translators {
+    loaded: Vec<(&'static str, Loaded)>,
+    unavailable: HashMap<&'static str, Instant>,
+}
+
+impl Translators {
+    fn get(&mut self, model: &'static Model) -> Option<&Loaded> {
+        if let Some(at) = self
+            .loaded
+            .iter()
+            .position(|(name, _)| *name == model.repository)
         {
+            let entry = self.loaded.remove(at);
+            self.loaded.push(entry);
+        } else {
+            if self
+                .unavailable
+                .get(model.repository)
+                .is_some_and(|until| Instant::now() < *until)
+            {
+                return None;
+            }
             match load(model) {
                 Ok(translator) => {
-                    loaded = Some((model.name, translator));
-                    unavailable_until = None;
+                    self.unavailable.remove(model.repository);
+                    if self.loaded.len() >= LOADED {
+                        self.loaded.remove(0);
+                    }
+                    self.loaded.push((model.repository, translator));
                 }
                 Err(error) => {
-                    log::warn!("translation model {} unavailable: {error}", model.name);
-                    unavailable_until = Some(Instant::now() + RETRY_AFTER);
+                    log::warn!(
+                        "translation model {} unavailable: {error}",
+                        model.repository
+                    );
+                    self.unavailable
+                        .insert(model.repository, Instant::now() + RETRY_AFTER);
+                    return None;
                 }
             }
         }
-        let outcome = match &loaded {
-            Some((name, translator)) if *name == model.name => {
-                match translate(translator, &job.text) {
-                    Ok(text) => Outcome::Translated {
-                        from: model.code.to_owned(),
-                        text,
-                    },
-                    Err(error) => {
-                        // The error names no text, only what went wrong.
-                        log::warn!("translation failed: {error}");
-                        Outcome::Failed
-                    }
-                }
-            }
-            _ => Outcome::Failed,
-        };
-        (job.done)(outcome);
+        self.loaded.last().map(|(_, translator)| translator)
     }
 }
 
-fn load(model: &Model) -> anyhow::Result<Loaded> {
+fn run(jobs: mpsc::Receiver<Job>) {
+    let mut translators = Translators::default();
+    for mut job in jobs {
+        let Some((from, models)) = plan(&job.text, &job.want) else {
+            (job.report)(Outcome::Untranslated);
+            continue;
+        };
+        (job.report)(Outcome::Translating {
+            from: from.to_owned(),
+        });
+        let mut text = job.text;
+        let mut failed = false;
+        for model in models {
+            let Some(translator) = translators.get(model) else {
+                failed = true;
+                break;
+            };
+            match translate(translator, model.target_token, &text) {
+                Ok(translated) => text = translated,
+                Err(error) => {
+                    // The error names no text, only what went wrong.
+                    log::warn!("translation failed: {error}");
+                    failed = true;
+                    break;
+                }
+            }
+        }
+        (job.report)(if failed {
+            Outcome::Failed
+        } else {
+            Outcome::Translated {
+                from: from.to_owned(),
+                text,
+            }
+        });
+    }
+}
+
+fn load(model: &'static Model) -> anyhow::Result<Loaded> {
     let dir = MODEL_DIR
         .get()
         .ok_or_else(|| anyhow::anyhow!("no model directory"))?;
@@ -248,7 +397,8 @@ fn load(model: &Model) -> anyhow::Result<Loaded> {
 }
 
 /// Translates each line on its own, so the message keeps its line breaks.
-fn translate(translator: &Loaded, text: &str) -> anyhow::Result<String> {
+/// `token`, for a model writing several languages, names the one to write.
+fn translate(translator: &Loaded, token: Option<&str>, text: &str) -> anyhow::Result<String> {
     let lines: Vec<&str> = text.lines().collect();
     let sources: Vec<&str> = lines
         .iter()
@@ -259,10 +409,14 @@ fn translate(translator: &Loaded, text: &str) -> anyhow::Result<String> {
         beam_size: 2,
         ..Default::default()
     };
-    let mut translated = translator
-        .translate_batch(&sources, &options, None)?
-        .into_iter()
-        .map(|(text, _)| text);
+    let translated = match token {
+        Some(token) => {
+            let prefixes = vec![vec![format!(">>{token}<<")]; sources.len()];
+            translator.translate_batch_with_source_prefix(&sources, &prefixes, &options, None)?
+        }
+        None => translator.translate_batch(&sources, &options, None)?,
+    };
+    let mut translated = translated.into_iter().map(|(text, _)| text);
     let joined = lines
         .iter()
         .map(|line| {
@@ -279,9 +433,10 @@ fn translate(translator: &Loaded, text: &str) -> anyhow::Result<String> {
 
 /// The model's folder, downloading and checking it first when it is not
 /// complete. A folder is complete once each file has matched its hash, which
-/// a marker records so the 140 MB are not hashed again at every start.
-fn ensure_model(dir: &Path, model: &Model) -> anyhow::Result<PathBuf> {
-    let folder = dir.join(model.name).join(model.revision);
+/// a marker records so a model's 100 MB or more are not hashed again at
+/// every start.
+fn ensure_model(dir: &Path, model: &'static Model) -> anyhow::Result<PathBuf> {
+    let folder = model.folder(dir);
     let marker = folder.join(".verified");
     if marker.is_file() {
         return Ok(folder);
@@ -296,10 +451,15 @@ fn ensure_model(dir: &Path, model: &Model) -> anyhow::Result<PathBuf> {
             "https://huggingface.co/{}/resolve/{}/{file}",
             model.repository, model.revision
         );
-        log::info!("downloading translation model file {}/{file}", model.name);
+        log::info!(
+            "downloading translation model file {}/{file}",
+            model.repository
+        );
         download(&url, &path, sha256)?;
     }
     std::fs::write(&marker, b"")?;
+    // Settings looks again.
+    *DOWNLOADED.lock().unwrap_or_else(|e| e.into_inner()) = None;
     Ok(folder)
 }
 
@@ -360,38 +520,117 @@ fn hex(bytes: &[u8]) -> String {
 mod tests {
     use super::*;
 
+    fn reads(codes: &[&str]) -> Want {
+        Want::new(
+            &codes
+                .iter()
+                .map(|code| (*code).to_owned())
+                .collect::<Vec<_>>(),
+        )
+        .unwrap()
+    }
+
     #[test]
-    fn catalan_and_valencian_have_a_model() {
+    fn catalan_and_valencian_are_told_from_spanish() {
         for text in [
             "Bon dia a tots! Com esteu?",
             "Xe, quina calor que fa hui, no vos pareix?",
             "Ací teniu les fotos de la festa de dissabte.",
             "Gràcies!",
             "Molt bé",
+            "D'acord, jo porte les cadires i la taula gran.",
         ] {
-            assert_eq!(
-                model_for(text).map(|model| model.code),
-                Some("ca"),
-                "{text}"
-            );
+            assert_eq!(detect(text), Some("ca"), "{text}");
+        }
+        for text in ["Mañana no puedo, tengo trabajo", "Hola, ¿qué tal estáis?"] {
+            assert_eq!(detect(text), Some("es"), "{text}");
         }
     }
 
     #[test]
-    fn languages_read_here_and_short_words_have_none() {
-        for text in [
-            "Mañana no puedo, tengo trabajo",
-            "Hola, ¿qué tal estáis?",
-            "Gracias!",
-            "Guten Morgen zusammen",
-            "See you tomorrow",
-            "ok",
-            "Hola",
-            "jajajaja",
-            "👍👍",
-            "https://example.com/a-very-long-path",
+    fn other_languages_are_told_apart() {
+        for (text, code) in [
+            ("Guten Morgen zusammen, wie geht es euch?", "de"),
+            ("See you all tomorrow at the station", "en"),
+            ("Bonne soirée à tous et à demain", "fr"),
+            ("Ci vediamo domani in piazza", "it"),
+            ("Obrigado a todos, até amanhã", "pt"),
+            ("Tot morgen allemaal, het was gezellig", "nl"),
+            ("Do zobaczenia jutro wieczorem", "pl"),
+            ("Увидимся завтра вечером", "ru"),
+            ("Побачимося завтра ввечері", "uk"),
+            ("Yarın akşam görüşürüz arkadaşlar", "tr"),
+            ("نراكم غدا في المساء", "ar"),
+            ("我们明天晚上见", "zh"),
+            ("Bihar arte, lagunak", "eu"),
         ] {
-            assert_eq!(model_for(text).map(|model| model.code), None, "{text}");
+            assert_eq!(detect(text), Some(code), "{text}");
+        }
+    }
+
+    #[test]
+    fn short_words_links_and_emoji_have_no_language() {
+        for text in ["ok", "Hola", "👍👍", "https://example.com/a-very-long-path"] {
+            assert_eq!(detect(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn only_languages_not_read_are_translated() {
+        let want = reads(&["es", "en"]);
+        assert_eq!(want.into, "es");
+        let (from, models) = plan("Bon dia a tots! Com esteu?", &want).unwrap();
+        assert_eq!(from, "ca");
+        assert_eq!(models.len(), 1);
+        assert!(plan("Mañana no puedo, tengo trabajo", &want).is_none());
+        assert!(plan("See you all tomorrow at the station", &want).is_none());
+        assert!(plan("Guten Morgen zusammen, wie geht es euch?", &want).is_some());
+    }
+
+    #[test]
+    fn translations_go_into_the_first_language_there_is_a_way_into() {
+        // Polish has no model into it: the next language is the one.
+        assert_eq!(reads(&["pl", "de"]).into, "de");
+        assert_eq!(Want::new(&["pl".to_owned()]), None);
+        assert_eq!(Want::new(&[]), None);
+    }
+
+    #[test]
+    fn every_language_reaches_every_language_translations_can_go_into() {
+        for (from, ..) in LANGUAGES {
+            for (into, ..) in LANGUAGES {
+                if from == into || !can_translate_into(into) {
+                    continue;
+                }
+                let models = route(from, into).unwrap_or_else(|| panic!("{from} to {into}"));
+                assert!((1..=2).contains(&models.len()));
+                assert_eq!(models.last().unwrap().target, *into);
+                assert!(models[0].source == *from || models[0].source == "mul");
+            }
+        }
+    }
+
+    #[test]
+    fn every_model_is_pinned_and_complete() {
+        for model in MODELS {
+            assert_eq!(model.revision.len(), 40, "{}", model.repository);
+            let names: Vec<&str> = model.files.iter().map(|(name, _)| *name).collect();
+            for needed in [
+                "config.json",
+                "model.bin",
+                "shared_vocabulary.json",
+                "source.spm",
+                "target.spm",
+            ] {
+                assert!(
+                    names.contains(&needed),
+                    "{} lacks {needed}",
+                    model.repository
+                );
+            }
+            for (_, sha256) in model.files {
+                assert_eq!(sha256.len(), 64, "{}", model.repository);
+            }
         }
     }
 
@@ -416,18 +655,29 @@ mod tests {
     #[test]
     fn a_verified_folder_is_used_as_it_is() {
         let root = tempfile::tempdir().unwrap();
-        let model = &MODELS[0];
-        let folder = root.path().join(model.name).join(model.revision);
+        let model = route("ca", "es").unwrap()[0];
+        let folder = root.path().join("opus-mt-ca-es").join(model.revision);
         std::fs::create_dir_all(&folder).unwrap();
         std::fs::write(folder.join(".verified"), b"").unwrap();
         assert_eq!(ensure_model(root.path(), model).unwrap(), folder);
     }
 
     #[test]
-    fn the_source_hash_is_stable() {
-        assert_eq!(source_hash(""), 0xcbf2_9ce4_8422_2325);
-        assert_eq!(source_hash("a"), 0xaf63_dc4c_8601_ec8c);
-        assert_ne!(source_hash("Bon dia"), source_hash("Bon dia!"));
+    fn the_request_hash_is_stable_and_names_the_languages() {
+        assert_eq!(fnv(0xcbf2_9ce4_8422_2325, "a"), 0xaf63_dc4c_8601_ec8c);
+        let spanish = reads(&["es"]).key();
+        assert_ne!(
+            request_hash("Bon dia", spanish),
+            request_hash("Bon dia!", spanish)
+        );
+        assert_ne!(
+            request_hash("Bon dia", spanish),
+            request_hash("Bon dia", reads(&["en"]).key())
+        );
+        assert_ne!(
+            request_hash("Bon dia", spanish),
+            request_hash("Bon dia", reads(&["es", "ca"]).key())
+        );
     }
 
     /// `ZAPFAST_TRANSLATION_MODEL=<folder>` runs the model in that folder,
@@ -441,6 +691,7 @@ mod tests {
         let translator = ct2rs::Translator::new(folder, &ct2rs::Config::default()).unwrap();
         let text = translate(
             &translator,
+            None,
             "Bon dia a tots!\n\nAcí teniu les fotos de la festa de dissabte.",
         )
         .unwrap();
@@ -449,6 +700,37 @@ mod tests {
         assert!(lines[0].contains("Buenos días"), "{text}");
         assert!(lines[1].is_empty(), "{text}");
         assert!(lines[2].contains("fiesta"), "{text}");
+    }
+
+    /// `ZAPFAST_TRANSLATION_MODELS=<folder>` downloads into that folder
+    /// the models these translations need (about 700 MB the first time)
+    /// and runs them: through English, and into a language a model writing
+    /// several wants named. Without it this passes untouched.
+    #[test]
+    fn downloaded_models_translate_through_english_and_into_named_languages() {
+        let Some(folder) = std::env::var_os("ZAPFAST_TRANSLATION_MODELS") else {
+            return;
+        };
+        set_model_dir(folder.into());
+        let mut translators = Translators::default();
+        let mut run = |text: &str, read: &[&str]| {
+            let (from, models) = plan(text, &reads(read)).unwrap();
+            let mut text = text.to_owned();
+            for model in models {
+                let translator = translators.get(model).unwrap();
+                text = translate(translator, model.target_token, &text).unwrap();
+            }
+            (from, text)
+        };
+        let (from, text) = run("Obrigado a todos, até amanhã à noite.", &["es"]);
+        assert_eq!(from, "pt");
+        assert!(text.contains("mañana"), "{text}");
+        let (from, text) = run("See you all tomorrow at the station.", &["ar"]);
+        assert_eq!(from, "en");
+        assert!(
+            text.chars().any(|c| ('\u{0600}'..='\u{06ff}').contains(&c)),
+            "{text}"
+        );
     }
 
     #[test]
