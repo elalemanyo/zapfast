@@ -25238,6 +25238,38 @@ mod tests {
         );
     }
 
+    /// A draft being translated again keeps the composer as it was: Send
+    /// stays, dimmed, rather than turning into a microphone as wide as the
+    /// labelled button and as tall.
+    #[test]
+    fn a_draft_being_translated_keeps_the_composer_its_height() {
+        let mut app = app();
+        let ctx = egui::Context::default();
+        app.attach(&ctx);
+        apply_flags(&mut app, Some("translation"));
+        let pill = |app: &mut App| {
+            for _ in 0..4 {
+                frame_sized(app, &ctx, 760.0, Vec::new());
+            }
+            ctx.data(|data| {
+                data.get_temp::<egui::Rect>(crate::ui::conversation::composer_pill_id())
+            })
+            .expect("the composer")
+        };
+        assert!(matches!(
+            app.draft_state(),
+            Some(crate::app::DraftState::Ready(_))
+        ));
+        let ready = pill(&mut app);
+        app.composer.pop();
+        assert_eq!(app.draft_state(), Some(crate::app::DraftState::Translating));
+        let translating = pill(&mut app);
+        assert!(
+            (translating.height() - ready.height()).abs() < 0.5,
+            "the composer went from {ready:?} to {translating:?}"
+        );
+    }
+
     /// The emoji and @mention suggestion lists sit on the composer as the
     /// strips do: as wide as it, and a strip's gap above it.
     #[test]

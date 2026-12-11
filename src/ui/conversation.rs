@@ -2222,16 +2222,20 @@ fn composer(app: &mut App, ui: &mut egui::Ui, chat: &Chat, review_send: Option<b
                         });
                     }
                 }
-                let ready = (!app.composer.trim().is_empty() && draft_ready)
+                let something = !app.composer.trim().is_empty()
                     || !app.pending.is_empty()
                     || (unsent_voice.is_some() && app.editing.is_none());
+                // A draft still being translated keeps its Send, dimmed:
+                // the microphone is for an empty composer only.
+                let ready = something
+                    && (draft_ready || app.composer.trim().is_empty());
                 let (fill, hover, icon) = if ready {
                     (palette.accent, palette.accent_hover, palette.on_accent)
                 } else {
                     (palette.surface, palette.surface_hover, palette.dim)
                 };
                 if review_send.is_none() {
-                last_line(ui, line, |ui| if !ready && app.editing.is_none() {
+                last_line(ui, line, |ui| if !something && app.editing.is_none() {
                     // An empty composer changes the send button to record.
                     if theme::circle_button(
                         ui,
