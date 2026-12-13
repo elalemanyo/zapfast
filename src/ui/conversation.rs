@@ -7095,6 +7095,12 @@ fn settled_width(ui: &egui::Ui, view: &View<'_>, message: &Message, cap: f32) ->
         };
     card.then(|| {
         let floor = CARD_WIDTH.min(cap).max(0.0);
+        // A reply or a link drawn beside its translation spans both columns.
+        if let Some((text, outcome)) = shown_translation(view, message)
+            && let Some(column) = translation_column(ui, view, text, outcome, cap)
+        {
+            return (2.0 * column + TRANSLATION_GAP).clamp(floor, cap);
+        }
         natural_text_width(ui, view, message, cap).map_or(floor, |width| width.clamp(floor, cap))
     })
 }
@@ -11069,21 +11075,65 @@ fn translation<'a>(
 /// Whether `message` is drawn with its translation beside it, which gives
 /// its bubble the room of two columns.
 fn shows_translation(view: &View<'_>, message: &Message) -> bool {
-    let Some((translations, want)) = view.translations else {
-        return false;
-    };
+    shown_translation(view, message).is_some()
+}
+
+/// The text of `message` and the translation drawn with it, if any.
+fn shown_translation<'a>(
+    view: &View<'a>,
+    message: &'a Message,
+) -> Option<(&'a str, &'a crate::translate::Outcome)> {
+    let (translations, want) = view.translations?;
     let Content::Text { text, .. } = &message.content else {
-        return false;
+        return None;
     };
-    matches!(
-        translations.get(&(message.chat.clone(), message.id.clone())),
-        Some((asked, Some(
-            crate::translate::Outcome::Translated { .. }
-            | crate::translate::Outcome::Translating { .. }
-            | crate::translate::Outcome::Written { .. },
-        )))
-            if *asked == translation_source(message, text, want)
-    )
+    match translations.get(&(message.chat.clone(), message.id.clone())) {
+        Some((
+            asked,
+            Some(
+                outcome @ (crate::translate::Outcome::Translated { .. }
+                | crate::translate::Outcome::Translating { .. }
+                | crate::translate::Outcome::Written { .. }),
+            ),
+        )) if *asked == translation_source(message, text, want) => Some((text, outcome)),
+        _ => None,
+    }
+}
+
+/// How wide each of the two columns of a message beside its translation is
+/// in a bubble `width` wide: as wide as the wider text needs, so a short
+/// message keeps a short bubble. `None` when they don't fit side by side.
+fn translation_column(
+    ui: &egui::Ui,
+    view: &View<'_>,
+    text: &str,
+    outcome: &crate::translate::Outcome,
+    width: f32,
+) -> Option<f32> {
+    if matches!(outcome, crate::translate::Outcome::Failed)
+        || width < 2.0 * TRANSLATION_COLUMN + TRANSLATION_GAP
+    {
+        return None;
+    }
+    let most = (width - TRANSLATION_GAP) / 2.0;
+    let natural = |text: &str| {
+        widgets::line(
+            ui,
+            text,
+            theme::regular(BODY_SIZE),
+            view.palette.text,
+            most,
+            usize::MAX,
+        )
+        .size()
+        .x
+    };
+    let translated = match outcome {
+        crate::translate::Outcome::Translated { text, .. }
+        | crate::translate::Outcome::Written { text, .. } => natural(text),
+        _ => 0.0,
+    };
+    Some((natural(text).max(translated) + 20.0).clamp(TRANSLATION_COLUMN.min(most), most))
 }
 
 /// The narrowest column the original and its translation are drawn side
@@ -11107,34 +11157,12 @@ fn translated_body(
     span: Option<f32>,
     actions: &mut Vec<Action>,
 ) {
-    let failed = matches!(outcome, crate::translate::Outcome::Failed);
-    if failed || width < 2.0 * TRANSLATION_COLUMN + TRANSLATION_GAP {
+    let Some(column) = translation_column(ui, view, text, outcome, width) else {
         rich_body(ui, view, message, text, width, None, span, actions);
         ui.add_space(6.0);
         translation_box(ui, view, message, text, outcome, width, actions);
         return;
-    }
-    // Each column is as wide as the wider text needs, so a short message
-    // keeps a short bubble.
-    let most = (width - TRANSLATION_GAP) / 2.0;
-    let natural = |text: &str| {
-        widgets::line(
-            ui,
-            text,
-            theme::regular(BODY_SIZE),
-            view.palette.text,
-            most,
-            usize::MAX,
-        )
-        .size()
-        .x
     };
-    let translated = match outcome {
-        crate::translate::Outcome::Translated { text, .. }
-        | crate::translate::Outcome::Written { text, .. } => natural(text),
-        _ => 0.0,
-    };
-    let column = (natural(text).max(translated) + 20.0).clamp(TRANSLATION_COLUMN.min(most), most);
     // The message's own language: what it was written in, or for one we
     // sent translated, what it went out in.
     let name = match outcome {
@@ -15526,6 +15554,59 @@ END:VCARD"
                     "the time goes below the two columns"
                 );
             }
+        });
+    }
+
+    #[test]
+    fn a_translated_reply_or_link_has_room_for_both_columns() {
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        with_still_view(|still| {
+            let text = "És molt necessari a tota la costa. Tavernes està fatal.";
+            let mut message = crate::archive::tests::message("1@s.whatsapp.net", "m1", 0, false);
+            message.content = Content::Text {
+                text: text.into(),
+                preview: None,
+            };
+            message.quoted = Some(crate::model::Quoted {
+                chat: None,
+                id: "q1".into(),
+                sender: "2@s.whatsapp.net".into(),
+                sender_name: None,
+                summary: "https://example.com/post".into(),
+                labelled: None,
+                mentions: Vec::new(),
+            });
+            const WANT: u64 = 7;
+            let mut translations = HashMap::new();
+            translations.insert(
+                (message.chat.clone(), message.id.clone()),
+                (
+                    crate::translate::request_hash(text, WANT),
+                    Some(crate::translate::Outcome::Translated {
+                        from: "ca".into(),
+                        text: "Es muy necesario en toda la costa. Tavernes está fatal.".into(),
+                    }),
+                ),
+            );
+            let view = View {
+                translations: Some((&translations, WANT)),
+                ..*still
+            };
+            let mut width = None;
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1000.0, 300.0))),
+                    ..Default::default()
+                },
+                |ui| width = settled_width(ui, &view, &message, TRANSLATED_MAX_WIDTH),
+            );
+            output.textures_delta.clear();
+            let width = width.expect("a reply settles its width");
+            assert!(
+                width >= 2.0 * TRANSLATION_COLUMN + TRANSLATION_GAP,
+                "a reply {width} wide puts its translation below"
+            );
         });
     }
 
