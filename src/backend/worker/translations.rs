@@ -21,6 +21,7 @@ impl Worker {
         text: String,
         want: crate::translate::Want,
         from_me: bool,
+        from: Option<String>,
     ) {
         if from_me {
             let source = crate::translate::written_hash(&text);
@@ -44,7 +45,13 @@ impl Worker {
             return;
         }
         let source = crate::translate::request_hash(&text, want.key());
-        match self.archive.translation(&chat, &id, source) {
+        // The reader's word on the language replaces what is kept, under
+        // the same hash, so it is what the message shows from now on.
+        let kept = match from {
+            Some(_) => Ok(None),
+            None => self.archive.translation(&chat, &id, source),
+        };
+        match kept {
             Ok(Some(translation)) => {
                 self.emit(Event::Translation {
                     chat,
@@ -65,6 +72,7 @@ impl Worker {
         crate::translate::submit(
             text,
             want,
+            from,
             Box::new(move |outcome| {
                 let _ = commands.send(Command::Translated {
                     chat: chat.clone(),
@@ -176,7 +184,14 @@ mod tests {
         );
         let want = crate::translate::Want::new(&["es".to_owned()]).unwrap();
         let ask = |worker: &mut Worker, id: &str, text: &str| {
-            worker.translate(PEER.into(), id.into(), text.into(), want.clone(), true);
+            worker.translate(
+                PEER.into(),
+                id.into(),
+                text.into(),
+                want.clone(),
+                true,
+                None,
+            );
             events
                 .try_iter()
                 .find_map(|event| match event {

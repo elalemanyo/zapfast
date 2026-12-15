@@ -194,6 +194,28 @@ pub fn draft_languages(own: &str) -> Vec<&'static str> {
     codes
 }
 
+/// The languages a received message can be said to be in, for the reader to
+/// correct a wrong guess: every language they don't read that there is a
+/// way to translate into `want.into` from, by name.
+pub fn source_languages(want: &Want) -> Vec<&'static str> {
+    let mut codes: Vec<&'static str> = LANGUAGES
+        .iter()
+        .map(|(code, ..)| *code)
+        .filter(|code| !want.read.iter().any(|read| read == code))
+        .filter(|code| route(code, &want.into).is_some())
+        .collect();
+    codes.sort_by_key(|code| language_name(code));
+    codes
+}
+
+/// `code` as [`LANGUAGES`] spells it, when it is one of them.
+fn known(code: &str) -> Option<&'static str> {
+    LANGUAGES
+        .iter()
+        .map(|(known, ..)| *known)
+        .find(|known| *known == code)
+}
+
 /// FNV-1a, from `hash`.
 fn fnv(hash: u64, text: &str) -> u64 {
     text.bytes().fold(hash, |hash, byte| {
@@ -246,9 +268,17 @@ pub fn detect(text: &str) -> Option<&'static str> {
 }
 
 /// The language `text` is in and the models that translate it, when it
-/// is in a language `want` does not read.
-fn plan(text: &str, want: &Want) -> Option<(&'static str, Vec<&'static Model>)> {
-    let from = detect(text)?;
+/// is in a language `want` does not read. `from`, when the reader said
+/// which language it is in, takes the place of lingua's guess.
+fn plan(
+    text: &str,
+    want: &Want,
+    from: Option<&str>,
+) -> Option<(&'static str, Vec<&'static Model>)> {
+    let from = match from {
+        Some(code) => known(code)?,
+        None => detect(text)?,
+    };
     if want.read.iter().any(|code| code == from) {
         return None;
     }
@@ -267,13 +297,7 @@ fn plan_draft(
     let own = |code: &str| code == into || read.iter().any(|read| read == code);
     let from = match detect(text).filter(|code| own(code)) {
         Some(code) => code,
-        None => {
-            let first = read.first()?;
-            LANGUAGES
-                .iter()
-                .map(|(code, ..)| *code)
-                .find(|code| code == first)?
-        }
+        None => known(read.first()?)?,
     };
     if from == into {
         return Some((from, Vec::new()));
@@ -330,8 +354,9 @@ type Report = Box<dyn FnMut(Outcome) + Send>;
 
 /// What a job asks.
 enum Ask {
-    /// A received message, translated when `Want` does not read it.
-    Read(Want),
+    /// A received message, translated when `Want` does not read it; from
+    /// the language the `String` names when the reader said which.
+    Read(Want, Option<String>),
     /// A draft, to go out in `into`; `read` is what the reader reads.
     Write { into: String, read: Vec<String> },
 }
@@ -391,17 +416,19 @@ fn queue() -> Option<&'static Queue> {
     })
 }
 
-/// Queues `text` for translation as `want` asks. `report` is called on the
-/// translation thread: with [`Outcome::Translating`] once the language is
-/// known, then with the outcome.
-pub fn submit(text: String, want: Want, mut report: Report) {
+/// Queues `text` for translation as `want` asks, from `from` (ISO 639-1)
+/// when the reader said which language it is in, else from the language
+/// lingua finds. `report` is called on the translation thread: with
+/// [`Outcome::Translating`] once the language is known, then with the
+/// outcome.
+pub fn submit(text: String, want: Want, from: Option<String>, mut report: Report) {
     let Some(queue) = queue() else {
         report(Outcome::Failed);
         return;
     };
     let job = Job {
         text,
-        ask: Ask::Read(want),
+        ask: Ask::Read(want, from),
         report,
     };
     queue
@@ -491,7 +518,9 @@ fn run(queue: &Queue) {
     loop {
         let mut job = queue.take();
         let planned = match &job.ask {
-            Ask::Read(want) => plan(&job.text, want).ok_or(Outcome::Untranslated),
+            Ask::Read(want, from) => {
+                plan(&job.text, want, from.as_deref()).ok_or(Outcome::Untranslated)
+            }
             Ask::Write { into, read } => plan_draft(&job.text, into, read).ok_or(Outcome::Failed),
         };
         let (from, models) = match planned {
@@ -729,12 +758,26 @@ mod tests {
     fn only_languages_not_read_are_translated() {
         let want = reads(&["es", "en"]);
         assert_eq!(want.into, "es");
-        let (from, models) = plan("Bon dia a tots! Com esteu?", &want).unwrap();
+        let (from, models) = plan("Bon dia a tots! Com esteu?", &want, None).unwrap();
         assert_eq!(from, "ca");
         assert_eq!(models.len(), 1);
-        assert!(plan("Mañana no puedo, tengo trabajo", &want).is_none());
-        assert!(plan("See you all tomorrow at the station", &want).is_none());
-        assert!(plan("Guten Morgen zusammen, wie geht es euch?", &want).is_some());
+        assert!(plan("Mañana no puedo, tengo trabajo", &want, None).is_none());
+        assert!(plan("See you all tomorrow at the station", &want, None).is_none());
+        assert!(plan("Guten Morgen zusammen, wie geht es euch?", &want, None).is_some());
+    }
+
+    /// A language the reader names takes the place of lingua's guess, and
+    /// the list they pick from leaves out what they read.
+    #[test]
+    fn the_reader_can_say_which_language_a_message_is_in() {
+        let want = reads(&["es", "en"]);
+        let (from, models) = plan("Bom dia a todos!", &want, Some("ca")).unwrap();
+        assert_eq!(from, "ca");
+        assert_eq!(models[0].source, "ca");
+        assert!(plan("Bom dia a todos!", &want, Some("xx")).is_none());
+        let languages = source_languages(&want);
+        assert!(languages.contains(&"ca") && languages.contains(&"pt"));
+        assert!(!languages.contains(&"es") && !languages.contains(&"en"));
     }
 
     #[test]
@@ -799,10 +842,10 @@ mod tests {
             let mut waiting = queue.waiting.lock().unwrap();
             waiting
                 .messages
-                .push_back(job("first", Ask::Read(reads(&["es"]))));
+                .push_back(job("first", Ask::Read(reads(&["es"]), None)));
             waiting
                 .messages
-                .push_back(job("second", Ask::Read(reads(&["es"]))));
+                .push_back(job("second", Ask::Read(reads(&["es"]), None)));
             waiting.draft = Some(job(
                 "old draft",
                 Ask::Write {
@@ -957,7 +1000,7 @@ mod tests {
         set_model_dir(folder.into());
         let mut translators = Translators::default();
         let mut run = |text: &str, read: &[&str]| {
-            let (from, models) = plan(text, &reads(read)).unwrap();
+            let (from, models) = plan(text, &reads(read), None).unwrap();
             let mut text = text.to_owned();
             for model in models {
                 let translator = translators.get(model).unwrap();
