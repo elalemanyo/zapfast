@@ -8776,6 +8776,7 @@ impl App {
                 id,
                 text,
                 from_me,
+                from,
             } => {
                 let Some(want) = self.settings.translation(self.locale) else {
                     return;
@@ -8787,20 +8788,34 @@ impl App {
                 };
                 let key = (chat.clone(), id.clone());
                 // A bubble drawn twice before its request is applied asks
-                // twice, and one being translated needs no second ask.
-                if let Some((asked, None | Some(crate::translate::Outcome::Translating { .. }))) =
-                    self.translations.get(&key)
+                // twice, and one being translated needs no second ask. The
+                // reader picking a language asks again unless it is the one
+                // already being translated from.
+                if let Some((asked, answer)) = self.translations.get(&key)
                     && *asked == source
+                    && match (&from, answer) {
+                        (None, None | Some(crate::translate::Outcome::Translating { .. })) => true,
+                        (Some(picked), Some(crate::translate::Outcome::Translating { from })) => {
+                            picked == from
+                        }
+                        _ => false,
+                    }
                 {
                     return;
                 }
-                self.translations.insert(key, (source, None));
+                // A picked language shows at once, rather than the
+                // translation vanishing until the worker answers.
+                let pending = from
+                    .clone()
+                    .map(|from| crate::translate::Outcome::Translating { from });
+                self.translations.insert(key, (source, pending));
                 self.backend.send(Command::Translate {
                     chat,
                     id,
                     text,
                     want,
                     from_me,
+                    from,
                 });
             }
             Action::SetReplyLanguage { chat, language } => {
@@ -14356,6 +14371,52 @@ mod tests {
     fn app() -> App {
         let root = std::env::temp_dir().join(format!("zapfast-app-{}", std::process::id()));
         App::headless(AppDirs::under(&root), Settings::default()).0
+    }
+
+    /// A translation from the wrong language is made again from the one the
+    /// reader picks, which shows at once; picking it twice asks once.
+    #[test]
+    fn a_picked_language_translates_the_message_again() {
+        use crate::translate::Outcome;
+        let mut app = app();
+        let ctx = egui::Context::default();
+        let (backend, mut commands) = Backend::recording();
+        app.backend = backend;
+        app.settings.translate_messages = true;
+        app.settings.read_languages = vec!["es".into()];
+        let want = app.settings.translation(app.locale).unwrap();
+        let chat = "15550002222@s.whatsapp.net";
+        let text = "Bon dia a tots!";
+        let source = crate::translate::request_hash(text, want.key());
+        let key = (chat.to_owned(), "in".to_owned());
+        app.translations.insert(
+            key.clone(),
+            (
+                source,
+                Some(Outcome::Translated {
+                    from: "pt".into(),
+                    text: "Buenos días".into(),
+                }),
+            ),
+        );
+        let pick = |from: &str| Action::Translate {
+            chat: chat.into(),
+            id: "in".into(),
+            text: text.into(),
+            from_me: false,
+            from: Some(from.into()),
+        };
+        app.apply(pick("ca"), &ctx);
+        assert_eq!(
+            app.translations[&key],
+            (source, Some(Outcome::Translating { from: "ca".into() }))
+        );
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(Command::Translate { from: Some(from), .. }) if from == "ca"
+        ));
+        app.apply(pick("ca"), &ctx);
+        assert!(commands.try_recv().is_err(), "already on its way");
     }
 
     /// A reply is written in Spanish and goes out in Catalan: translated
