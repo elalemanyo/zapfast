@@ -3313,6 +3313,10 @@ struct View<'a> {
     /// what is asked of them (`crate::translate::Want::key`) while Settings
     /// translates messages; `None` while it does not.
     translations: Option<(&'a crate::account::Translations, u64)>,
+    /// The languages a received message's translation can be made from
+    /// instead, when the one found was wrong
+    /// (`crate::translate::source_languages`).
+    translate_from: &'a [&'static str],
 }
 
 /// How far `message`'s attachment download has got, once the worker has said.
@@ -3741,6 +3745,11 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat, under: f32) {
     }
     let names_or = |id: &str, hint: Option<&str>| app.display_name_or(id, hint);
     let mention_names = |id: &str| app.mention_name(id);
+    let want = app.settings.translation(app.locale);
+    let translate_from = want
+        .as_ref()
+        .map(crate::translate::source_languages)
+        .unwrap_or_default();
     let keyboard_navigation = std::cell::Cell::new(false);
     // The list's name says whose messages it holds. Built only while a screen
     // reader is attached, like the rows' labels, once the list's node exists.
@@ -3803,10 +3812,8 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat, under: f32) {
         copy_rows: (!app.selection.as_ref().is_some_and(|(id, _)| *id == chat.id))
             .then_some(app.copy_rows.as_ref()),
         download_progress: app.download_progress.get(&chat.id),
-        translations: app
-            .settings
-            .translation(app.locale)
-            .map(|want| (&app.translations, want.key())),
+        translations: want.as_ref().map(|want| (&app.translations, want.key())),
+        translate_from: &translate_from,
     };
     let mut actions = Vec::new();
     let mut anchored = false;
@@ -8387,6 +8394,11 @@ pub(crate) fn list_menu(
     let mention_names = |id: &str| app.mention_name(id);
     let avatars = HashMap::new();
     let keyboard_navigation = std::cell::Cell::new(false);
+    let want = app.settings.translation(app.locale);
+    let translate_from = want
+        .as_ref()
+        .map(crate::translate::source_languages)
+        .unwrap_or_default();
     let view = View {
         palette: app.palette,
         locale: app.locale,
@@ -8416,10 +8428,8 @@ pub(crate) fn list_menu(
         account_receipts_off: app.account_receipts_off,
         copy_rows: Some(app.copy_rows.as_ref()),
         download_progress: app.download_progress.get(&chat.id),
-        translations: app
-            .settings
-            .translation(app.locale)
-            .map(|want| (&app.translations, want.key())),
+        translations: want.as_ref().map(|want| (&app.translations, want.key())),
+        translate_from: &translate_from,
         selecting: false,
         motion_playing: None,
         starred: marks.starred.then_some(&stars),
@@ -11066,6 +11076,7 @@ fn translation<'a>(
                 id: message.id.clone(),
                 text: text.to_owned(),
                 from_me: message.from_me,
+                from: None,
             });
             None
         }
@@ -11261,7 +11272,25 @@ fn translation_box(
                 _ => (Icon::Languages, String::new(), None),
             };
             match outcome {
-                Outcome::Translated { .. } | Outcome::Written { .. } => {
+                Outcome::Translated { from, .. } => {
+                    let shown = shown.map_or("", String::as_str);
+                    let picker = heading(ui, icon, &format!("{label} ▾"));
+                    from_menu(view, message, text, from, &picker, actions);
+                    ui.add_space(2.0);
+                    let line = widgets::line(
+                        ui,
+                        shown,
+                        theme::regular(BODY_SIZE),
+                        palette.text,
+                        inner,
+                        usize::MAX,
+                    );
+                    let (rect, _) = ui.allocate_exact_size(line.size(), Sense::hover());
+                    if ui.is_rect_visible(rect) {
+                        line.paint(ui, rect.min, palette.text);
+                    }
+                }
+                Outcome::Written { .. } => {
                     let text = shown.map_or("", String::as_str);
                     heading(ui, icon, &label);
                     ui.add_space(2.0);
@@ -11307,6 +11336,7 @@ fn translation_box(
                             id: message.id.clone(),
                             text: text.to_owned(),
                             from_me: message.from_me,
+                            from: None,
                         });
                     }
                 }
@@ -11324,6 +11354,54 @@ fn translation_box(
         },
         accent,
     );
+}
+
+/// The menu under a translation's heading, to say which language the
+/// message is really in when the one found was wrong (Catalan taken for
+/// Portuguese, say); the pick translates it again and is kept with it.
+fn from_menu(
+    view: &View<'_>,
+    message: &Message,
+    text: &str,
+    from: &str,
+    heading: &egui::Response,
+    actions: &mut Vec<Action>,
+) {
+    if view.translate_from.is_empty() {
+        return;
+    }
+    let palette = view.palette;
+    let response = heading
+        .interact(Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(crate::i18n::gettext(
+            view.locale,
+            "Wrong language? Pick the one it is in",
+        ));
+    egui::Popup::menu(&response)
+        .width(170.0)
+        .frame(widgets::menu_frame(&palette))
+        .show(|ui| {
+            widgets::rich_text(
+                ui,
+                &crate::i18n::gettext(view.locale, "Translate from"),
+                theme::semibold(12.0),
+                palette.secondary,
+            );
+            for code in view.translate_from {
+                let icon = (*code == from).then_some(Icon::Check);
+                let name = crate::i18n::gettext(view.locale, crate::translate::language_name(code));
+                if widgets::menu_item(ui, &palette, icon, &name) && *code != from {
+                    actions.push(Action::Translate {
+                        chat: message.chat.clone(),
+                        id: message.id.clone(),
+                        text: text.to_owned(),
+                        from_me: false,
+                        from: Some((*code).to_owned()),
+                    });
+                }
+            }
+        });
 }
 
 /// Draws formatted message text. `reserve` leaves footer space on the last
@@ -15482,6 +15560,7 @@ END:VCARD"
             copy_rows: Some(app.copy_rows.as_ref()),
             download_progress: None,
             translations: None,
+            translate_from: &[],
             selecting: false,
             motion_playing: None,
             starred: None,

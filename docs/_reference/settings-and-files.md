@@ -207,7 +207,11 @@ name or description, in the interface language or in English.
   computer. Translations are kept in the encrypted archive with their
   message, and an edited message, or a change of languages, is translated
   again. Only messages that come into view are translated. If a model cannot
-  be downloaded, the message offers to try again.
+  be downloaded, the message offers to try again. When the language is
+  guessed wrong (a mixed Catalan and Spanish message taken for Portuguese,
+  say), click **Translated from** above the translation and pick the language
+  the message is in: it is translated again from that one, and the choice is
+  kept with the message.
 
   Replies can go out translated too. In a chat whose others write a language
   you don't read, the composer has a translate button; in any other chat,

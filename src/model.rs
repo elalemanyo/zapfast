@@ -3162,12 +3162,14 @@ pub enum Action {
     /// Translate a received message when it is in a language the reader
     /// does not read (`crate::translate`); `text` is what the bubble draws.
     /// Also a click on a failed translation, to try again. For a message we
-    /// sent (`from_me`), what we wrote, if it went out translated.
+    /// sent (`from_me`), what we wrote, if it went out translated. `from`
+    /// is the language the reader picked when the one found was wrong.
     Translate {
         chat: ChatId,
         id: String,
         text: String,
         from_me: bool,
+        from: Option<String>,
     },
     /// Replies in `chat` go out in `language` (ISO 639-1), translated from
     /// what the reader writes; `None` sends what they write as it is.

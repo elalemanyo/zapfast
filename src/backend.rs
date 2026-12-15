@@ -293,6 +293,9 @@ pub enum Command {
         /// A message we sent: only what we wrote is looked for, in the
         /// archive, and nothing is translated.
         from_me: bool,
+        /// The language the reader says the message is in (ISO 639-1), in
+        /// place of the one found; its translation replaces any kept.
+        from: Option<String>,
     },
     /// Translates the composer's draft into `into` ahead of every received
     /// message (`crate::translate::submit_draft`); answered by
