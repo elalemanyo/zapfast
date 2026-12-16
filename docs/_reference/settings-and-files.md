@@ -222,7 +222,11 @@ name or description, in the interface language or in English.
   gets only the translation; what you wrote stays beside your message in the
   encrypted archive on this computer, and nowhere else. Each chat remembers
   its language until you turn it off. Replies cannot go out in Portuguese or
-  Turkish, for want of a model. Captions and voice messages are sent as they
+  Turkish, for want of a model. When you write in Spanish, replies can also
+  go out in **Valencian**, in the forms the Acadèmia Valenciana de la Llengua
+  sets ("este", "seua", "tindre"), with a model of the Transducens group
+  (Universitat d'Alacant) made from OPUS-MT. Valencian messages you receive
+  are read as Catalan. Captions and voice messages are sent as they
   are.
 - **Pause other media while recording or playing**: pause music and videos in
   other apps while you record, or while a voice message, audio, or video plays
