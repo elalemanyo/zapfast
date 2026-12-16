@@ -1,0 +1,73 @@
+name: Sync with upstream
+
+# Keeps this fork on top of crmne/zapfast: rebases the fork's main (upstream
+# plus this workflow) and each branch in BRANCHES onto upstream's main, and
+# force-pushes them, so their history stays linear. A branch whose commits
+# no longer apply cleanly is left alone and the job fails, which GitHub
+# emails about; rebase it by hand then.
+#
+# Pushes go through the SYNC_TOKEN secret, a fine-grained personal access
+# token for this repository with Contents and Workflows read and write: the
+# built-in token may not push upstream's workflow changes, and its pushes
+# would not start the Mac app build.
+on:
+  schedule:
+    - cron: "17 5 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sync-upstream
+
+env:
+  UPSTREAM: https://github.com/crmne/zapfast.git
+  BRANCHES: main feature/translate-messages
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.SYNC_TOKEN }}
+
+      - name: Rebase onto upstream
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git fetch --quiet "$UPSTREAM" main
+          upstream="$(git rev-parse FETCH_HEAD)"
+          failed=""
+          for branch in $BRANCHES; do
+            if ! git fetch --quiet origin "$branch"; then
+              echo "::warning::$branch is not on the fork"
+              continue
+            fi
+            before="$(git rev-parse FETCH_HEAD)"
+            if git merge-base --is-ancestor "$upstream" "$before"; then
+              echo "$branch is up to date"
+              continue
+            fi
+            git checkout --quiet --detach "$before"
+            if ! git rebase --quiet "$upstream"; then
+              git rebase --abort
+              echo "::error::$branch does not rebase cleanly onto upstream main"
+              failed="$failed $branch"
+              continue
+            fi
+            if [ -n "$(git rev-list --merges "$upstream..HEAD")" ]; then
+              echo "::error::$branch would carry merge commits"
+              failed="$failed $branch"
+              continue
+            fi
+            # Refused if someone pushed to the branch since it was read.
+            git push --force-with-lease="refs/heads/$branch:$before" origin "HEAD:refs/heads/$branch"
+            echo "$branch rebased onto $(git rev-parse --short "$upstream")"
+          done
+          if [ -n "$failed" ]; then
+            echo "Not synced:$failed"
+            exit 1
+          fi
