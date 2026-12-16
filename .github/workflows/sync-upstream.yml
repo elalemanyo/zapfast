@@ -11,8 +11,9 @@ name: Sync with upstream
 # built-in token may not push upstream's workflow changes, and its pushes
 # would not start the Mac app build.
 on:
+  # 01:17 UTC: 02:17 in Germany in winter, 03:17 in summer.
   schedule:
-    - cron: "17 5 * * *"
+    - cron: "17 1 * * *"
   workflow_dispatch:
 
 permissions:
