@@ -9,6 +9,10 @@ takes the direct model when there is one, otherwise the models through English
 the commit its `main` has now, with every file's SHA-256, so the app downloads
 exactly what was reviewed here.
 
+A few languages have no OPUS-MT model of their own and are only written,
+never detected: VARIANTS names each one's model (Apache-2.0 too), pinned the
+same way from the folder of its repository that holds the CTranslate2 export.
+
 Run it again to add a language or move to newer conversions:
 
     python3 .github/scripts/translation-models.py
@@ -26,6 +30,12 @@ LANGUAGES = "ar ca de en es eu fr it nl pl pt ru tr uk zh".split()
 SOURCES = [
     "gaudi/opus-mt-{}-{}-ctranslate2",
     "manancode/opus-mt-{}-{}-ctranslate2-android",
+]
+# Languages only written, by BCP 47 tag: (source, target, repository, folder).
+VARIANTS = [
+    # Transducens (Universitat d'Alacant): OPUS-MT es-ca fine-tuned to write
+    # Valencian as the AVL standard has it ("este", "seua", "tindre").
+    ("es", "ca-valencia", "Transducens/opus-mt-es-va", "ct2"),
 ]
 # The files CTranslate2 and its SentencePiece tokenizer read.
 FILES = {"config.json", "model.bin", "shared_vocabulary.json", "source.spm", "target.spm"}
@@ -94,13 +104,16 @@ def needed(pairs):
     return sorted(want)
 
 
-def describe(repository, target):
+def describe(repository, target, folder=""):
+    """Pins `repository`'s model in `folder`: each file is named by its path
+    in the repository, and the app keeps it under its own name."""
     revision = json.loads(get(f"https://huggingface.co/api/models/{repository}"))["sha"]
-    tree = json.loads(get(f"https://huggingface.co/api/models/{repository}/tree/{revision}"))
+    tree_url = f"https://huggingface.co/api/models/{repository}/tree/{revision}"
+    tree = json.loads(get(f"{tree_url}/{folder}" if folder else tree_url))
     files, size, vocabulary = [], 0, None
     for entry in tree:
         name = entry["path"]
-        if entry["type"] != "file" or name not in FILES:
+        if entry["type"] != "file" or name.rsplit("/", 1)[-1] not in FILES:
             continue
         lfs = entry.get("lfs")
         url = f"https://huggingface.co/{repository}/resolve/{revision}/{name}"
@@ -113,6 +126,8 @@ def describe(repository, target):
                 vocabulary = (vocabulary or "") + data.decode("utf-8", "replace")
         files.append((name, sha256))
         size += entry.get("lfs", {}).get("size") or entry.get("size", 0)
+    if {name.rsplit("/", 1)[-1] for name, _ in files} != FILES:
+        raise SystemExit(f"{repository} lacks some of {sorted(FILES)} in '{folder}'")
     token = None
     tokens = set(re.findall(r">>([A-Za-z_]+)<<", vocabulary or ""))
     if len(tokens) > 1:
@@ -128,6 +143,9 @@ def main():
     for source, target in needed(pairs):
         print(f"{source}-{target}")
         rows.append((source, target, *describe(pairs[(source, target)], target)))
+    for source, target, repository, folder in VARIANTS:
+        print(f"{source}-{target}")
+        rows.append((source, target, *describe(repository, target, folder)))
     lines = [
         "// Written by .github/scripts/translation-models.py; do not edit.",
         "",

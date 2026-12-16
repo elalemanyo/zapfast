@@ -51,6 +51,13 @@ pub const LANGUAGES: &[(&str, Language, &str)] = &[
     ("uk", Language::Ukrainian, "Ukrainian"),
 ];
 
+/// Languages translations can be written in but lingua does not tell apart:
+/// BCP 47 tag, English name. Each one is only a draft's language, from a
+/// model of its own ([`MODELS`]), and never a received message's: Valencian
+/// is read as Catalan, which [`LANGUAGES`] has.
+/// `.github/scripts/translation-models.py` pins their models.
+pub const WRITTEN_ONLY: &[(&str, &str)] = &[("ca-valencia", "Valencian")];
+
 /// The least confidence lingua must have in a message's language, and the
 /// least lead it must have over the runner-up, before it is translated.
 /// Short Catalan lines ("Molt bé", "Bon dia a tots!") score 0.3 to 0.7.
@@ -75,7 +82,7 @@ const LOADED: usize = 3;
 pub struct Model {
     /// ISO 639-1 code of the language it reads, or `mul` for many.
     pub source: &'static str,
-    /// ISO 639-1 code of the language it writes.
+    /// ISO 639-1 code of the language it writes, or a [`WRITTEN_ONLY`] tag.
     pub target: &'static str,
     repository: &'static str,
     revision: &'static str,
@@ -84,7 +91,8 @@ pub struct Model {
     /// The token a model writing several languages wants before the text,
     /// naming the one to write.
     target_token: Option<&'static str>,
-    /// Every file the model needs, with its SHA-256.
+    /// Every file the model needs, by its path in the repository, with its
+    /// SHA-256. Each is kept in the model's folder under its own name.
     files: &'static [(&'static str, &'static str)],
 }
 
@@ -144,13 +152,15 @@ pub enum Outcome {
     Written { sent_in: String, text: String },
 }
 
-/// The English name of a language in [`LANGUAGES`], for the interface to
-/// translate.
+/// The English name of a language in [`LANGUAGES`] or [`WRITTEN_ONLY`], for
+/// the interface to translate.
 pub fn language_name(code: &str) -> &'static str {
     LANGUAGES
         .iter()
-        .find(|(known, ..)| *known == code)
-        .map_or("another language", |(.., name)| name)
+        .map(|(known, _, name)| (*known, *name))
+        .chain(WRITTEN_ONLY.iter().copied())
+        .find(|(known, _)| *known == code)
+        .map_or("another language", |(_, name)| name)
 }
 
 /// Whether messages can be translated into `code`.
@@ -188,6 +198,7 @@ pub fn draft_languages(own: &str) -> Vec<&'static str> {
     let mut codes: Vec<&'static str> = LANGUAGES
         .iter()
         .map(|(code, ..)| *code)
+        .chain(WRITTEN_ONLY.iter().map(|(code, _)| *code))
         .filter(|code| *code != own && route(own, code).is_some())
         .collect();
     codes.sort_by_key(|code| language_name(code));
@@ -622,7 +633,7 @@ fn ensure_model(dir: &Path, model: &'static Model) -> anyhow::Result<PathBuf> {
     }
     std::fs::create_dir_all(&folder)?;
     for (file, sha256) in model.files {
-        let path = folder.join(file);
+        let path = folder.join(local_name(file));
         if path.is_file() && hash_file(&path)? == *sha256 {
             continue;
         }
@@ -640,6 +651,12 @@ fn ensure_model(dir: &Path, model: &'static Model) -> anyhow::Result<PathBuf> {
     // Settings looks again.
     *DOWNLOADED.lock().unwrap_or_else(|e| e.into_inner()) = None;
     Ok(folder)
+}
+
+/// The name a model's file is kept under: its own, without the folders it
+/// sits in on Hugging Face.
+fn local_name(file: &str) -> &str {
+    file.rsplit('/').next().unwrap_or(file)
 }
 
 /// Downloads `url` to `path` through a staging file, which takes its place
@@ -900,7 +917,11 @@ mod tests {
     fn every_model_is_pinned_and_complete() {
         for model in MODELS {
             assert_eq!(model.revision.len(), 40, "{}", model.repository);
-            let names: Vec<&str> = model.files.iter().map(|(name, _)| *name).collect();
+            let names: Vec<&str> = model
+                .files
+                .iter()
+                .map(|(name, _)| local_name(name))
+                .collect();
             for needed in [
                 "config.json",
                 "model.bin",
@@ -918,6 +939,33 @@ mod tests {
                 assert_eq!(sha256.len(), 64, "{}", model.repository);
             }
         }
+    }
+
+    #[test]
+    fn valencian_is_written_from_spanish_only_and_never_read() {
+        let model = route("es", "ca-valencia").unwrap();
+        assert_eq!(model.len(), 1);
+        assert_eq!(model[0].repository, "Transducens/opus-mt-es-va");
+        assert_eq!(language_name("ca-valencia"), "Valencian");
+        assert!(draft_languages("es").contains(&"ca-valencia"));
+        assert!(draft_languages("es").contains(&"ca"));
+        // No model writes it from English, so neither from anything else.
+        assert!(!draft_languages("en").contains(&"ca-valencia"));
+        assert!(!draft_languages("ca").contains(&"ca-valencia"));
+        assert!(!can_translate_into("ca-valencia"));
+        // A Valencian message is Catalan to the reader.
+        assert!(!source_languages(&reads(&["es"])).contains(&"ca-valencia"));
+        assert_eq!(known("ca-valencia"), None);
+        let (from, models) =
+            plan_draft("Yo llevo el pan y el vino.", "ca-valencia", &["es".into()]).unwrap();
+        assert_eq!(from, "es");
+        assert_eq!(models[0].target, "ca-valencia");
+    }
+
+    #[test]
+    fn files_in_a_folder_are_kept_under_their_own_name() {
+        assert_eq!(local_name("ct2/model.bin"), "model.bin");
+        assert_eq!(local_name("model.bin"), "model.bin");
     }
 
     #[test]
@@ -1017,6 +1065,36 @@ mod tests {
             text.chars().any(|c| ('\u{0600}'..='\u{06ff}').contains(&c)),
             "{text}"
         );
+    }
+
+    /// As above, with `ZAPFAST_TRANSLATION_MODELS=<folder>`: a Spanish
+    /// draft goes out in Valencian (a 75 MB model the first time), with the
+    /// forms the AVL sets rather than central Catalan's.
+    #[test]
+    fn a_downloaded_model_writes_a_spanish_draft_in_valencian() {
+        let Some(folder) = std::env::var_os("ZAPFAST_TRANSLATION_MODELS") else {
+            return;
+        };
+        set_model_dir(folder.into());
+        let (from, models) = plan_draft(
+            "Este año vendremos todos a la fiesta del pueblo.",
+            "ca-valencia",
+            &["es".into()],
+        )
+        .unwrap();
+        assert_eq!(from, "es");
+        let model = models[0];
+        let mut translators = Translators::default();
+        let translator = translators.get(model).unwrap();
+        let text = translate(
+            translator,
+            model.target_token,
+            "Este año vendremos todos a la fiesta del pueblo.",
+        )
+        .unwrap()
+        .to_lowercase();
+        assert!(text.contains("este") && !text.contains("aquest"), "{text}");
+        assert!(text.contains("poble"), "{text}");
     }
 
     #[test]
