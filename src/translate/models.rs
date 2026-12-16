@@ -3063,4 +3063,34 @@ pub const MODELS: &[Model] = &[
             ),
         ],
     },
+    Model {
+        source: "es",
+        target: "ca-valencia",
+        repository: "Transducens/opus-mt-es-va",
+        revision: "5d6b7f095b99414ed1d10b9bd08078a2503739ee",
+        size: 75432827,
+        target_token: None,
+        files: &[
+            (
+                "ct2/config.json",
+                "8f6496adfc930cbfecbe8281112197705c488fab47d34b4829b06d7f478909af",
+            ),
+            (
+                "ct2/model.bin",
+                "f0d9a1e9252b187b44dbd0119f2478a1390349433976f748828782f0b798906d",
+            ),
+            (
+                "ct2/shared_vocabulary.json",
+                "45bb2e0cfb458a9ba9809e8bcf5959221b288e76e38eca4f155c17695fcffd40",
+            ),
+            (
+                "ct2/source.spm",
+                "e2ed341b4908a0f4d26581861fa65cab841ac2fa7a8baf356bdf627f5c715407",
+            ),
+            (
+                "ct2/target.spm",
+                "783e8d6ca7357517f3b98f356c73b68dbbb0fd49a3c0e86dafc67645a56a4e47",
+            ),
+        ],
+    },
 ];
