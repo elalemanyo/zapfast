@@ -8300,6 +8300,12 @@ impl Worker {
                 from_me,
                 from,
             } => self.translate(chat, id, text, want, from_me, from),
+            Command::HideTranslation {
+                chat,
+                id,
+                source,
+                from,
+            } => self.hide_translation(chat, id, source, from),
             Command::TranslateDraft {
                 request,
                 text,

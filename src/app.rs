@@ -8818,6 +8818,31 @@ impl App {
                     from,
                 });
             }
+            Action::HideTranslation {
+                chat,
+                id,
+                text,
+                from,
+            } => {
+                let Some(want) = self.settings.translation(self.locale) else {
+                    return;
+                };
+                let source = crate::translate::request_hash(&text, want.key());
+                // Gone at once, rather than when the worker has filed it.
+                self.translations.insert(
+                    (chat.clone(), id.clone()),
+                    (
+                        source,
+                        Some(crate::translate::Outcome::Hidden { from: from.clone() }),
+                    ),
+                );
+                self.backend.send(Command::HideTranslation {
+                    chat,
+                    id,
+                    source,
+                    from,
+                });
+            }
             Action::SetReplyLanguage { chat, language } => {
                 self.set_reply_language(chat, language);
             }
@@ -14417,6 +14442,66 @@ mod tests {
         ));
         app.apply(pick("ca"), &ctx);
         assert!(commands.try_recv().is_err(), "already on its way");
+    }
+
+    /// A translation the reader takes away goes at once and is filed, and
+    /// asking for it back from its language translates it again.
+    #[test]
+    fn a_translation_can_be_taken_away_and_brought_back() {
+        use crate::translate::Outcome;
+        let mut app = app();
+        let ctx = egui::Context::default();
+        let (backend, mut commands) = Backend::recording();
+        app.backend = backend;
+        app.settings.translate_messages = true;
+        app.settings.read_languages = vec!["es".into()];
+        let want = app.settings.translation(app.locale).unwrap();
+        let chat = "15550002222@s.whatsapp.net";
+        let text = "Bon dia a tots!";
+        let source = crate::translate::request_hash(text, want.key());
+        let key = (chat.to_owned(), "in".to_owned());
+        app.translations.insert(
+            key.clone(),
+            (
+                source,
+                Some(Outcome::Translated {
+                    from: "ca".into(),
+                    text: "Buenos días a todos".into(),
+                }),
+            ),
+        );
+        app.apply(
+            Action::HideTranslation {
+                chat: chat.into(),
+                id: "in".into(),
+                text: text.into(),
+                from: "ca".into(),
+            },
+            &ctx,
+        );
+        let hidden = Outcome::Hidden { from: "ca".into() };
+        assert_eq!(app.translations[&key], (source, Some(hidden)));
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(Command::HideTranslation { source: filed, from, .. })
+                if filed == source && from == "ca"
+        ));
+        let translate = |from: Option<&str>| Action::Translate {
+            chat: chat.into(),
+            id: "in".into(),
+            text: text.into(),
+            from_me: false,
+            from: from.map(str::to_owned),
+        };
+        app.apply(translate(Some("ca")), &ctx);
+        assert_eq!(
+            app.translations[&key],
+            (source, Some(Outcome::Translating { from: "ca".into() }))
+        );
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(Command::Translate { from: Some(from), .. }) if from == "ca"
+        ));
     }
 
     /// A reply is written in Spanish and goes out in Catalan: translated

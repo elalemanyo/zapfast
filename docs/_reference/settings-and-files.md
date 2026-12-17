@@ -211,7 +211,9 @@ name or description, in the interface language or in English.
   guessed wrong (a mixed Catalan and Spanish message taken for Portuguese,
   say), click **Translated from** above the translation and pick the language
   the message is in: it is translated again from that one, and the choice is
-  kept with the message.
+  kept with the message. **Don't translate** in the same menu takes the
+  translation away for that message; right-click the message and choose
+  **Show translation** to bring it back.
 
   Replies can go out translated too. In a chat whose others write a language
   you don't read, the composer has a translate button; in any other chat,
