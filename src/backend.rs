@@ -297,6 +297,16 @@ pub enum Command {
         /// place of the one found; its translation replaces any kept.
         from: Option<String>,
     },
+    /// Keeps a received message untranslated: the reader took its
+    /// translation from `from` away. Kept under `source`, the message's
+    /// `crate::translate::request_hash`, so an edit or a change of languages
+    /// asks again.
+    HideTranslation {
+        chat: ChatId,
+        id: String,
+        source: u64,
+        from: String,
+    },
     /// Translates the composer's draft into `into` ahead of every received
     /// message (`crate::translate::submit_draft`); answered by
     /// [`Event::DraftTranslation`] under `request`, the draft's

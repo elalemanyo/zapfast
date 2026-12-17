@@ -146,6 +146,9 @@ pub enum Outcome {
     Translated { from: String, text: String },
     /// A model or the translation failed.
     Failed,
+    /// The reader took the translation away; `from` is the language the
+    /// message is in (ISO 639-1), to translate it from when they want it back.
+    Hidden { from: String },
     /// A message we sent translated: `text` is what we wrote, and the
     /// message went out in the language `sent_in` names (ISO 639-1). It is
     /// kept on this computer only.

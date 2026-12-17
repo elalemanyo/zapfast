@@ -3171,6 +3171,15 @@ pub enum Action {
         from_me: bool,
         from: Option<String>,
     },
+    /// Takes away a received message's translation from `from`, and keeps
+    /// it away while its text and the reader's languages stay the same;
+    /// `Translate` with `from` brings it back. `text` is what the bubble draws.
+    HideTranslation {
+        chat: ChatId,
+        id: String,
+        text: String,
+        from: String,
+    },
     /// Replies in `chat` go out in `language` (ISO 639-1), translated from
     /// what the reader writes; `None` sends what they write as it is.
     SetReplyLanguage {
