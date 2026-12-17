@@ -53,14 +53,22 @@ impl Worker {
         };
         match kept {
             Ok(Some(translation)) => {
+                // An empty text is the reader having taken it away.
+                let outcome = if translation.text.is_empty() {
+                    Outcome::Hidden {
+                        from: translation.language,
+                    }
+                } else {
+                    Outcome::Translated {
+                        from: translation.language,
+                        text: translation.text,
+                    }
+                };
                 self.emit(Event::Translation {
                     chat,
                     id,
                     source,
-                    outcome: Outcome::Translated {
-                        from: translation.language,
-                        text: translation.text,
-                    },
+                    outcome,
                 });
                 return;
             }
@@ -92,7 +100,9 @@ impl Worker {
         source: u64,
         outcome: Outcome,
     ) {
-        if let Outcome::Translated { from, text } = &outcome {
+        if let Outcome::Translated { from, text } = &outcome
+            && !text.is_empty()
+        {
             let translation = Translation {
                 language: from.clone(),
                 text: text.clone(),
@@ -109,6 +119,25 @@ impl Worker {
             id,
             source,
             outcome,
+        });
+    }
+
+    /// Keeps a received message untranslated, as a translation from `from`
+    /// with no text, under `source`: an edit or a change of languages
+    /// translates it again, and so does the reader picking a language.
+    pub(super) fn hide_translation(&mut self, chat: ChatId, id: String, source: u64, from: String) {
+        let hidden = Translation {
+            language: from.clone(),
+            text: String::new(),
+        };
+        if let Err(error) = self.archive.set_translation(&chat, &id, source, &hidden) {
+            log::warn!("hidden translation not stored: {error}");
+        }
+        self.emit(Event::Translation {
+            chat,
+            id,
+            source,
+            outcome: Outcome::Hidden { from },
         });
     }
 
@@ -221,5 +250,35 @@ mod tests {
         );
         worker.archive.delete_message(PEER, "out").unwrap();
         assert_eq!(ask(&mut worker, "out", sent).1, Outcome::Untranslated);
+    }
+
+    /// A translation the reader took away stays away for the same text and
+    /// languages, without translating it again; an edit asks afresh.
+    #[tokio::test]
+    async fn a_hidden_translation_stays_hidden() {
+        let (mut worker, events, _, _) = super::super::receipt_tests::worker();
+        worker.archive.ensure_chat(PEER, "Fixture").unwrap();
+        let text = "Bon dia a tots!";
+        let mut message = crate::archive::tests::message(PEER, "in", 10, false);
+        message.content = crate::model::Content::text(text.to_owned());
+        worker.archive.insert_message(&message, None).unwrap();
+        let want = crate::translate::Want::new(&["es".to_owned()]).unwrap();
+        let source = crate::translate::request_hash(text, want.key());
+        let answer = || {
+            events.try_iter().find_map(|event| match event {
+                Event::Translation { outcome, .. } => Some(outcome),
+                _ => None,
+            })
+        };
+        let hidden = Outcome::Hidden { from: "ca".into() };
+        worker.hide_translation(PEER.into(), "in".into(), source, "ca".into());
+        assert_eq!(answer(), Some(hidden.clone()));
+        worker.translate(PEER.into(), "in".into(), text.into(), want, false, None);
+        assert_eq!(answer(), Some(hidden));
+        let edited = crate::translate::request_hash("Bon dia!", 0);
+        assert_eq!(
+            worker.archive.translation(PEER, "in", edited).unwrap(),
+            None
+        );
     }
 }

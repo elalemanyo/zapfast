@@ -9515,6 +9515,22 @@ fn context_menu(
             selected.unwrap_or_else(|| markup::source(&text, &mentions)),
         ));
     }
+    if let Some((text, from)) = hidden_translation(view, message)
+        && widgets::menu_item(
+            ui,
+            &palette,
+            Some(Icon::Languages),
+            &crate::i18n::gettext(view.locale, "Show translation"),
+        )
+    {
+        actions.push(Action::Translate {
+            chat: chat.clone(),
+            id: message.id.clone(),
+            text: text.to_owned(),
+            from_me: false,
+            from: Some(from.to_owned()),
+        });
+    }
     let age = view.now - message.timestamp;
     let editable = message.from_me && message.content.editable_text().is_some();
     let can_edit = editable && age <= crate::app::EDIT_WINDOW.as_secs() as i64;
@@ -11818,7 +11834,8 @@ fn translation_source(message: &Message, text: &str, want: u64) -> u64 {
 /// one the first time the message is drawn and again after an edit or a
 /// change of languages, or what we wrote beside a message we sent
 /// translated. Nothing is drawn for text in a language read here, nor
-/// before the worker has said which language it is in.
+/// before the worker has said which language it is in, nor once the reader
+/// took the translation away.
 fn translation<'a>(
     view: &View<'a>,
     message: &Message,
@@ -11831,9 +11848,12 @@ fn translation<'a>(
     }
     let source = translation_source(message, text, want);
     match translations.get(&(message.chat.clone(), message.id.clone())) {
-        Some((asked, outcome)) if *asked == source => outcome
-            .as_ref()
-            .filter(|outcome| **outcome != crate::translate::Outcome::Untranslated),
+        Some((asked, outcome)) if *asked == source => outcome.as_ref().filter(|outcome| {
+            !matches!(
+                outcome,
+                crate::translate::Outcome::Untranslated | crate::translate::Outcome::Hidden { .. }
+            )
+        }),
         _ => {
             actions.push(Action::Translate {
                 chat: message.chat.clone(),
@@ -11844,6 +11864,23 @@ fn translation<'a>(
             });
             None
         }
+    }
+}
+
+/// The text of a received `message` whose translation the reader took away,
+/// and the language it is in, to bring the translation back from.
+fn hidden_translation<'a>(view: &View<'a>, message: &'a Message) -> Option<(&'a str, &'a str)> {
+    let (translations, want) = view.translations?;
+    let Content::Text { text, .. } = &message.content else {
+        return None;
+    };
+    match translations.get(&(message.chat.clone(), message.id.clone())) {
+        Some((asked, Some(crate::translate::Outcome::Hidden { from })))
+            if !message.from_me && *asked == translation_source(message, text, want) =>
+        {
+            Some((text, from))
+        }
+        _ => None,
     }
 }
 
@@ -12104,7 +12141,7 @@ fn translation_box(
                         });
                     }
                 }
-                Outcome::Untranslated => {}
+                Outcome::Untranslated | Outcome::Hidden { .. } => {}
             }
         });
     let rect = frame.response.rect;
@@ -12122,7 +12159,8 @@ fn translation_box(
 
 /// The menu under a translation's heading, to say which language the
 /// message is really in when the one found was wrong (Catalan taken for
-/// Portuguese, say); the pick translates it again and is kept with it.
+/// Portuguese, say), or that it needs no translation; the pick translates it
+/// again, or takes the translation away, and is kept with it.
 fn from_menu(
     view: &View<'_>,
     message: &Message,
@@ -12131,9 +12169,6 @@ fn from_menu(
     heading: &egui::Response,
     actions: &mut Vec<Action>,
 ) {
-    if view.translate_from.is_empty() {
-        return;
-    }
     let palette = view.palette;
     let response = heading
         .interact(Sense::click())
@@ -12146,6 +12181,23 @@ fn from_menu(
         .width(170.0)
         .frame(widgets::menu_frame(&palette))
         .show(|ui| {
+            if widgets::menu_item(
+                ui,
+                &palette,
+                Some(Icon::X),
+                &crate::i18n::gettext(view.locale, "Don't translate"),
+            ) {
+                actions.push(Action::HideTranslation {
+                    chat: message.chat.clone(),
+                    id: message.id.clone(),
+                    text: text.to_owned(),
+                    from: from.to_owned(),
+                });
+            }
+            if view.translate_from.is_empty() {
+                return;
+            }
+            widgets::menu_separator(ui, &palette);
             widgets::rich_text(
                 ui,
                 &crate::i18n::gettext(view.locale, "Translate from"),
@@ -17916,6 +17968,24 @@ END:VCARD"
             let (actions, footer_space) = draw_at(&view, &message, 600.0);
             assert_eq!(asks(&actions), 0);
             assert!(footer_space.is_none());
+
+            // Taken away: the text alone, with nothing asked again.
+            translations.insert(
+                key.clone(),
+                (
+                    source,
+                    Some(crate::translate::Outcome::Hidden { from: "ca".into() }),
+                ),
+            );
+            let view = View {
+                translations: Some((&translations, WANT)),
+                ..*still
+            };
+            assert!(!shows_translation(&view, &message));
+            assert_eq!(hidden_translation(&view, &message), Some((text, "ca")));
+            let (actions, footer_space) = draw(&view, &message);
+            assert_eq!(asks(&actions), 0);
+            assert!(footer_space.is_some(), "the time fits beside the text");
 
             // An edit asks again.
             message.content = Content::Text {
