@@ -1477,7 +1477,7 @@ fn read_languages(ui: &mut egui::Ui, app: &mut App) {
                             let label = label
                                 .interact(egui::Sense::click())
                                 .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                .on_hover_text(
+                                .bidi_hover_text(
                                     crate::i18n::gettext(locale, "Translate into {}")
                                         .replace("{}", &name(code)),
                                 );

@@ -16462,6 +16462,7 @@ mod tests {
         app.composer.clear();
         app.apply(
             Action::SendText {
+                written: None,
                 chat: chat.into(),
                 text: "Corrected".into(),
                 quoting: None,
@@ -16538,6 +16539,7 @@ mod tests {
             app.composer.clear();
             app.apply(
                 Action::SendText {
+                    written: None,
                     chat: chat.into(),
                     text: "The message".into(),
                     quoting: None,
@@ -30096,6 +30098,7 @@ mod tests {
 
         app.apply(
             Action::SendText {
+                written: None,
                 chat: chat.into(),
                 text: "After".into(),
                 quoting: None,

@@ -2607,7 +2607,7 @@ fn composer_pill(palette: &Palette) -> Frame {
 fn labeled_send_width(ui: &egui::Ui, label: &str, height: f32) -> f32 {
     let text = ui
         .painter()
-        .layout_no_wrap(label.to_owned(), theme::semibold(14.0), Color32::WHITE)
+        .bidi_layout_no_wrap(label.to_owned(), theme::semibold(14.0), Color32::WHITE)
         .size()
         .x;
     (SEND_LABEL_PADDING + SEND_ICON + SEND_ICON_GAP + text + SEND_LABEL_PADDING + 2.0)
@@ -2649,7 +2649,7 @@ fn labeled_send_button(
             vec2(SEND_ICON, SEND_ICON),
         );
         theme::paint_icon(ui, Icon::Send, icon, SEND_ICON, color);
-        let galley = painter.layout_no_wrap(label.to_owned(), theme::semibold(14.0), color);
+        let galley = painter.bidi_layout_no_wrap(label.to_owned(), theme::semibold(14.0), color);
         painter.galley(
             egui::pos2(
                 icon.right() + SEND_ICON_GAP,
@@ -2669,16 +2669,16 @@ fn labeled_send_button(
 
 /// A small clickable word in the translation strip's heading.
 fn strip_link(ui: &mut egui::Ui, label: &str, color: Color32, tooltip: &str) -> egui::Response {
-    ui.add(
-        egui::Label::new(
-            egui::RichText::new(label)
-                .font(theme::semibold(12.0))
-                .color(color),
-        )
-        .sense(Sense::click()),
-    )
-    .on_hover_cursor(egui::CursorIcon::PointingHand)
-    .on_hover_text(tooltip)
+    let link = crate::bidi::label_widget(
+        ui,
+        egui::RichText::new(label)
+            .font(theme::semibold(12.0))
+            .color(color),
+        egui::TextWrapMode::Extend,
+    );
+    ui.add(link.sense(Sense::click()))
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .bidi_hover_text(tooltip)
 }
 
 /// The draft's translation into the chat's language, above the field,
@@ -2916,7 +2916,7 @@ fn draft_translation_strip(app: &mut App, ui: &mut egui::Ui, chat: &Chat) {
                         }
                         let response = response
                             .on_hover_cursor(egui::CursorIcon::Text)
-                            .on_hover_text(crate::i18n::gettext(locale, "Click to change it"));
+                            .bidi_hover_text(crate::i18n::gettext(locale, "Click to change it"));
                         if response.clicked() {
                             ui.ctx()
                                 .data_mut(|data| data.insert_temp(edit_id.with("focus"), true));
@@ -3485,9 +3485,10 @@ struct View<'a> {
     names_or: &'a dyn Fn(&str, Option<&str>) -> String,
     /// Resolves mention names without replacing our name with "You".
     mention_names: &'a dyn Fn(&str) -> String,
-    /// The message a quote names, while this chat has it loaded: its picture
-    /// goes on the quote. A quote from another chat shows none.
-    quoted: &'a dyn Fn(&crate::model::Quoted) -> Option<&'a Message>,
+    /// The chat's loaded messages, where a quote finds the message it names:
+    /// its picture goes on the quote. A quote from another chat shows none.
+    /// A slice, not a lookup closure, so `View` stays covariant.
+    quoted: &'a [Message],
     avatars: &'a HashMap<String, Option<PathBuf>>,
     contacts: &'a HashMap<String, crate::model::Contact>,
     now: i64,
@@ -3954,12 +3955,6 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat, under: f32) {
     }
     let names_or = |id: &str, hint: Option<&str>| app.display_name_or(id, hint);
     let mention_names = |id: &str| app.mention_name(id);
-    let loaded = &conversation.messages;
-    let quoted = |quoted: &crate::model::Quoted| {
-        loaded
-            .iter()
-            .find(|message| quoted.chat.is_none() && message.id == quoted.id)
-    };
     let want = app.settings.translation(app.locale);
     let translate_from = want
         .as_ref()
@@ -4011,7 +4006,7 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat, under: f32) {
         keyboard_navigation: &keyboard_navigation,
         names_or: &names_or,
         mention_names: &mention_names,
-        quoted: &quoted,
+        quoted: &conversation.messages,
         avatars: &avatars,
         contacts: &app.contacts,
         now: crate::util::now(),
@@ -7842,7 +7837,10 @@ const QUOTE_PICTURE_ROOM: f32 = REPLY_PICTURE + QUOTE_PICTURE_PAD + 8.0 - 10.0;
 
 /// The quoted message, when it has a picture for its quote.
 fn quoted_picture<'a>(view: &View<'a>, quoted: &crate::model::Quoted) -> Option<&'a Message> {
-    (view.quoted)(quoted).filter(|message| has_reply_picture(message))
+    view.quoted
+        .iter()
+        .find(|message| quoted.chat.is_none() && message.id == quoted.id)
+        .filter(|message| has_reply_picture(message))
 }
 
 fn quote_block(
@@ -9051,7 +9049,7 @@ pub(crate) fn list_menu(
         keyboard_navigation: &keyboard_navigation,
         names_or: &names_or,
         mention_names: &mention_names,
-        quoted: &|_| None,
+        quoted: &[],
         avatars: &avatars,
         contacts: &app.contacts,
         now: crate::util::now(),
@@ -11869,7 +11867,7 @@ fn translation<'a>(
 
 /// The text of a received `message` whose translation the reader took away,
 /// and the language it is in, to bring the translation back from.
-fn hidden_translation<'a>(view: &View<'a>, message: &'a Message) -> Option<(&'a str, &'a str)> {
+fn hidden_translation<'a, 'm>(view: &View<'a>, message: &'m Message) -> Option<(&'m str, &'a str)> {
     let (translations, want) = view.translations?;
     let Content::Text { text, .. } = &message.content else {
         return None;
@@ -11891,10 +11889,10 @@ fn shows_translation(view: &View<'_>, message: &Message) -> bool {
 }
 
 /// The text of `message` and the translation drawn with it, if any.
-fn shown_translation<'a>(
+fn shown_translation<'a, 'm>(
     view: &View<'a>,
-    message: &'a Message,
-) -> Option<(&'a str, &'a crate::translate::Outcome)> {
+    message: &'m Message,
+) -> Option<(&'m str, &'a crate::translate::Outcome)> {
     let (translations, want) = view.translations?;
     let Content::Text { text, .. } = &message.content else {
         return None;
@@ -12173,7 +12171,7 @@ fn from_menu(
     let response = heading
         .interact(Sense::click())
         .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text(crate::i18n::gettext(
+        .bidi_hover_text(crate::i18n::gettext(
             view.locale,
             "Wrong language? Pick the one it is in",
         ));
@@ -17572,7 +17570,7 @@ END:VCARD"
             keyboard_navigation: &keyboard_navigation,
             names_or: &names_or,
             mention_names: &mention_names,
-            quoted: &|_| None,
+            quoted: &[],
             avatars: &avatars,
             contacts: &app.contacts,
             now: 0,
@@ -18874,7 +18872,7 @@ mod reaction_tests {
             keyboard_navigation: &keyboard_navigation,
             names_or: &names_or,
             mention_names: &mention_names,
-            quoted: &|_| None,
+            quoted: &[],
             avatars: &avatars,
             contacts: &app.contacts,
             now: 0,
@@ -18891,6 +18889,8 @@ mod reaction_tests {
             starred: None,
             pins: pins.as_ref(),
             pin_notices: &[],
+            translations: None,
+            translate_from: &[],
         };
         let mut actions = Vec::new();
         let mut out = ctx.run_ui(
